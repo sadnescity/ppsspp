@@ -191,6 +191,10 @@ static std::vector<MCPToolDef> GetToolDefs() {
 			{"path", "string", "Explicit file to read instead of a slot.", false},
 		}},
 		{"list_save_states", "List the save state slots for the running game, with their timestamps.", {}},
+		{"load_game", "Load a game (ISO, CSO, PBP or ELF), replacing whatever is running. Stops the current game first, so this also reloads a file that was rebuilt at the same path.", {
+			{"path", "string", "Path to the game file to load.", true},
+		}},
+		{"unload_game", "Stop the running game and return to the menu.", {}},
 		{"list_threads", "List PSP kernel threads with their status and PC.", {}},
 		{"set_breakpoint", "Set a CPU execution breakpoint at the given address.", {
 			{"address", "string", "Address to set breakpoint at. Hex with 0x prefix or decimal.", true},
@@ -1035,6 +1039,105 @@ static std::string HandleListSaveStates(const JsonGet &args) {
 		j.pop();
 	}
 	j.pop();
+	j.end();
+	return ToolResultText(j.str());
+}
+
+// Waits for the boot state to settle after a posted UI message. The queue is
+// drained by the main thread, so nothing moves here until it runs a frame; if
+// it never does, time out and say so rather than hanging the request.
+static bool MCPWaitForBootState(BootState wanted, double timeout) {
+	const double start = time_now_d();
+	while (time_now_d() - start < timeout) {
+		const BootState state = PSP_GetBootState();
+		if (state == wanted)
+			return true;
+		if (wanted == BootState::Complete && state == BootState::Failed)
+			return false;
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
+	return false;
+}
+
+static std::string HandleUnloadGame(const JsonGet &args) {
+	if (PSP_GetBootState() == BootState::Off)
+		return ToolResultText("No game loaded.");
+
+	System_PostUIMessage(UIMessage::REQUEST_GAME_STOP);
+	if (!MCPWaitForBootState(BootState::Off, 20.0)) {
+		return ToolResultText("The game did not stop within 20 seconds. It may be mid-boot, "
+			"or the emulator may not be running frames.", true);
+	}
+	return ToolResultText("Game unloaded.");
+}
+
+static std::string HandleLoadGame(const JsonGet &args) {
+	std::string path;
+	if (!args.getString("path", &path) || path.empty())
+		return ToolResultText("A path to the game is required.", true);
+
+	const Path file(path);
+	if (!File::Exists(file))
+		return ToolResultText("No such file: " + file.ToVisualString(), true);
+
+	// Always stop first, even when no game is running: the screen that owns the
+	// boot refuses to start one while another is up, and refuses outright when
+	// the path is the one already running -- which is exactly the case this
+	// exists for, reloading an ISO that was just rebuilt in place.
+	if (PSP_GetBootState() != BootState::Off) {
+		System_PostUIMessage(UIMessage::REQUEST_GAME_STOP);
+		if (!MCPWaitForBootState(BootState::Off, 20.0)) {
+			return ToolResultText("The running game did not stop within 20 seconds, so the new "
+				"one was not started.", true);
+		}
+	}
+
+	// The boot request is handled by whichever screen is on top, and the one
+	// being torn down drops it, so keep asking until the boot takes rather than
+	// guessing when the switch has happened.
+	const double start = time_now_d();
+	bool started = false;
+	while (time_now_d() - start < 20.0) {
+		System_PostUIMessage(UIMessage::REQUEST_GAME_BOOT, file.ToString());
+		for (int i = 0; i < 25 && !started; i++) {
+			const BootState state = PSP_GetBootState();
+			if (state == BootState::Booting || state == BootState::Complete) {
+				started = true;
+				break;
+			}
+			if (state == BootState::Failed)
+				return ToolResultText("The emulator failed to boot " + file.ToVisualString(), true);
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		}
+		if (started)
+			break;
+	}
+	if (!started)
+		return ToolResultText("The emulator never picked up the boot request.", true);
+
+	if (!MCPWaitForBootState(BootState::Complete, 60.0)) {
+		return ToolResultText("The game did not finish booting within 60 seconds. Its state is "
+			"whatever the emulator reached; check get_status.", true);
+	}
+
+	// Boot completing is not the same as the game running: for a moment the
+	// module is loaded but the core has not been let go yet, and a caller that
+	// reads memory straight after would find it sitting at the entry point.
+	const double settle = time_now_d();
+	while (Core_IsStepping() && time_now_d() - settle < 5.0)
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+	JsonWriter j;
+	j.begin();
+	j.writeString("result", "success");
+	j.writeString("status", Core_IsStepping() ? "stepping" : "running");
+	j.writeString("path", file.ToVisualString());
+	const std::string title = g_paramSFO.GetValueString("TITLE");
+	if (!title.empty())
+		j.writeString("title", title);
+	const std::string discID = g_paramSFO.GetValueString("DISC_ID");
+	if (!discID.empty())
+		j.writeString("disc_id", discID);
 	j.end();
 	return ToolResultText(j.str());
 }
@@ -2022,6 +2125,8 @@ static std::map<std::string, ToolHandler> &GetToolHandlers() {
 		{"save_state", HandleSaveState},
 		{"load_state", HandleLoadState},
 		{"list_save_states", HandleListSaveStates},
+		{"load_game", HandleLoadGame},
+		{"unload_game", HandleUnloadGame},
 		{"list_threads", HandleListThreads},
 		{"set_breakpoint", HandleSetBreakpoint},
 		{"remove_breakpoint", HandleRemoveBreakpoint},
