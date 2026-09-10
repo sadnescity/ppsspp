@@ -25,6 +25,7 @@
 #include "Common/Thread/ThreadManager.h"
 #include "Common/UI/UI.h"
 #include "Common/UI/View.h"
+#include "Common/UI/ScreenManager.h"
 #include "Common/UI/ViewGroup.h"
 
 #include "Core/Config.h"
@@ -33,20 +34,15 @@
 
 #include "UI/InstallUpdateScreen.h"
 #include "UI/MiscViews.h"
+#include "UI/EmuScreen.h"
 
-// An updater carries one file list per hardware revision, and anything the chosen model's list
-// doesn't name isn't part of its firmware. Unpacking the model we claim to be keeps flash0
-// consistent with what the emulator reports to games.
-static PSPModelGeneration EmulatedModelGeneration() {
-	return g_Config.iPSPModel == PSP_MODEL_FAT ? PSPModelGeneration::PSP_1000 : PSPModelGeneration::PSP_2000;
-}
-
-InstallUpdateScreen::InstallUpdateScreen(const Path &path, std::string_view title)
-	: UISimpleBaseDialogScreen(Path(), SimpleDialogFlags::ContentsCanScroll), path_(path), title_(title) {
+InstallUpdateScreen::InstallUpdateScreen(const Path &path, std::string_view title, bool allowRun, u64 archiveSize)
+	: UISimpleBaseDialogScreen(Path(), SimpleDialogFlags::ContentsCanScroll), path_(path), title_(title), allowRun_(allowRun) {
 	destination_ = GetSysDirectory(DIRECTORY_NAND);
 
+	fileSize_ = archiveSize;
 	File::FileInfo fileInfo;
-	if (File::GetFileInfo(path_, &fileInfo)) {
+	if (fileSize_ == 0 && File::GetFileInfo(path_, &fileInfo)) {
 		fileSize_ = fileInfo.size;
 	}
 	// There's no practical way to merge two firmwares, so an install replaces whatever is there.
@@ -64,6 +60,7 @@ void InstallUpdateScreen::CreateDialogViews(UI::ViewGroup *parent) {
 	auto di = GetI18NCategory(I18NCat::DIALOG);
 	auto iz = GetI18NCategory(I18NCat::INSTALLZIP);
 	auto st = GetI18NCategory(I18NCat::STORE);  // Borrow "Size" from here, like GameScreen does.
+	auto dev = GetI18NCategory(I18NCat::DEVELOPER);
 
 	LinearLayout *container = parent->Add(new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(600, WRAP_CONTENT, 0.0f, UI::Gravity::G_HCENTER, Margins(10))));
 
@@ -84,7 +81,8 @@ void InstallUpdateScreen::CreateDialogViews(UI::ViewGroup *parent) {
 	container->Add(new TextView(GetFriendlyPath(destination_)))->SetAlign(FLAG_WRAP_TEXT);
 
 	if (overwrites_) {
-		container->Add(new NoticeView(NoticeLevel::WARN, di->T("Confirm Overwrite"), ""));
+		container->Add(new NoticeView(NoticeLevel::WARN, di->T("Confirm Overwrite"),
+			iz->T("The firmware already installed will be erased first")));
 	}
 
 	container->Add(new Spacer(12.0f));
@@ -93,6 +91,13 @@ void InstallUpdateScreen::CreateDialogViews(UI::ViewGroup *parent) {
 	installChoice_->OnClick.Add([this](UI::EventParams &e) {
 		StartInstall();
 	});
+
+	if (allowRun_) {
+		Choice *runChoice = container->Add(new Choice(dev->T("Run"), ImageID("I_PLAY")));
+		runChoice->OnClick.Add([this](UI::EventParams &e) {
+			screenManager()->switchScreen(new EmuScreen(path_));
+		});
+	}
 
 	progressBar_ = container->Add(new ProgressBar());
 	progressBar_->SetVisibility(V_GONE);
@@ -124,6 +129,13 @@ void InstallUpdateScreen::StartInstall() {
 		options.progress = [state](float progress) {
 			state->progress = progress;
 		};
+		// Two firmwares can't be merged - a file the new one doesn't have would linger and still
+		// get loaded - so start from an empty NAND.
+		if (!EraseInstalledFirmware(destination, &state->error)) {
+			state->success = false;
+			state->done = true;
+			return;
+		}
 		state->success = UnpackUpdater(path, destination, options, &state->stats, &state->error);
 		if (state->success && state->stats.written == 0) {
 			// Nothing came out, so the archive had no file list for the model we asked for -
