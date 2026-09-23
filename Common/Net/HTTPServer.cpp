@@ -112,6 +112,7 @@ void ServerRequest::WriteHttpResponseHeader(const char *ver, int status, int64_t
 	const char *statusStr;
 	switch (status) {
 	case 200: statusStr = "OK"; break;
+	case 202: statusStr = "Accepted"; break;
 	case 206: statusStr = "Partial Content"; break;
 	case 301: statusStr = "Moved Permanently"; break;
 	case 302: statusStr = "Found"; break;

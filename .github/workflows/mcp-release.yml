@@ -60,7 +60,8 @@ jobs:
           name: PPSSPP with MCP server
           body: |
             PPSSPP built from the `mcp` branch, with the Model Context Protocol
-            debug server included (36 tools, HTTP on port 27077).
+            debug server included (47 tools, Streamable HTTP at http://localhost:27077/mcp,
+            MCP 2026-07-28 and the older initialize-based revisions).
 
             Enable it under **Settings -> Tools -> Developer tools -> Enable MCP server**.
 

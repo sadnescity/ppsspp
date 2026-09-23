@@ -98,7 +98,7 @@ static std::string MakeJsonRpcResult(const std::string &idRaw, const std::string
 	return j.str();
 }
 
-static std::string MakeJsonRpcError(const std::string &idRaw, int code, const std::string &message) {
+static std::string MakeJsonRpcError(const std::string &idRaw, int code, const std::string &message, const std::string &dataJson = "") {
 	JsonWriter j;
 	j.begin();
 	j.writeString("jsonrpc", "2.0");
@@ -106,6 +106,8 @@ static std::string MakeJsonRpcError(const std::string &idRaw, int code, const st
 	j.pushDict("error");
 	j.writeInt("code", code);
 	j.writeString("message", message);
+	if (!dataJson.empty())
+		j.writeRaw("data", dataJson);
 	j.pop();
 	j.end();
 	return j.str();
@@ -118,10 +120,18 @@ struct MCPToolParam {
 	bool required;
 };
 
+// Reported to clients as tool annotations (readOnlyHint / destructiveHint).
+enum MCPToolFlags {
+	MCP_TOOL_READONLY = 1,
+	// Overwrites state that can't be restored: memory, registers, save state files, the running game.
+	MCP_TOOL_DESTRUCTIVE = 2,
+};
+
 struct MCPToolDef {
 	const char *name;
 	const char *description;
 	std::vector<MCPToolParam> params;
+	int flags = 0;
 };
 
 static std::string BuildInputSchema(const MCPToolDef &tool) {
@@ -148,54 +158,54 @@ static std::string BuildInputSchema(const MCPToolDef &tool) {
 
 static std::vector<MCPToolDef> GetToolDefs() {
 	return {
-		{"get_status", "Get the current emulator status (running, paused, stepping, no game loaded).", {}},
-		{"get_game_info", "Get information about the currently loaded game (title, disc ID, version).", {}},
+		{"get_status", "Get the current emulator status (running, paused, stepping, no game loaded).", {}, MCP_TOOL_READONLY},
+		{"get_game_info", "Get information about the currently loaded game (title, disc ID, version).", {}, MCP_TOOL_READONLY},
 		{"read_memory", "Read bytes from PSP memory. Returns hex string. Memory regions: RAM at 0x08000000 (32MB, or 64MB on Slim), VRAM 2MB at 0x04000000, scratchpad 16KB at 0x00010000. User code starts at 0x08800000.", {
 			{"address", "string", "Memory address to read from. Hex with 0x prefix (e.g. \"0x08800000\") or decimal.", true},
 			{"size", "number", "Number of bytes to read.", true},
-		}},
+		}, MCP_TOOL_READONLY},
 		{"write_memory", "Write bytes to PSP memory.", {
 			{"address", "string", "Memory address to write to. Hex with 0x prefix (e.g. \"0x08800000\") or decimal.", true},
 			{"hex", "string", "Hex string of bytes to write (e.g. \"0102AABB\").", true},
-		}},
-		{"read_registers", "Read CPU registers. Returns all GPR registers, HI, LO, and PC.", {}},
+		}, MCP_TOOL_DESTRUCTIVE},
+		{"read_registers", "Read CPU registers. Returns all GPR registers, HI, LO, and PC.", {}, MCP_TOOL_READONLY},
 		{"write_register", "Write a value to a CPU register.", {
 			{"register", "string", "Register name (r0-r31, or named: zero,at,v0-v1,a0-a3,t0-t9,s0-s7,k0-k1,gp,sp,fp,ra,hi,lo,pc).", true},
 			{"value", "number", "Value to write.", true},
-		}},
+		}, MCP_TOOL_DESTRUCTIVE},
 		{"disassemble", "Disassemble MIPS instructions at a given address. Stops at jr ra (function return) by default.", {
 			{"address", "string", "Start address to disassemble. Hex with 0x prefix or decimal.", true},
 			{"count", "number", "Maximum number of instructions to disassemble (default 16).", false},
 			{"stop", "string", "Stop behavior: 'return' (default, stop at jr ra) or 'none' (disassemble exactly count instructions).", false},
-		}},
+		}, MCP_TOOL_READONLY},
 		{"assemble", "Assemble a single MIPS instruction and write it to memory.", {
 			{"address", "string", "Address to write the assembled instruction. Hex with 0x prefix or decimal.", true},
 			{"instruction", "string", "MIPS assembly instruction (e.g. \"addiu a0, zero, 1\").", true},
-		}},
+		}, MCP_TOOL_DESTRUCTIVE},
 		{"search_memory", "Search PSP memory for a byte pattern within a memory region.", {
 			{"hex", "string", "Hex string pattern to search for.", true},
 			{"region", "string", "Memory region to search: 'ram' (default, user RAM), 'vram', 'scratchpad', or 'kernel'. Sets default start/end bounds.", false},
 			{"start", "string", "Start address override. Hex with 0x prefix or decimal.", false},
 			{"end", "string", "End address override. Hex with 0x prefix or decimal.", false},
 			{"max_results", "number", "Maximum results to return (default 16, max 256).", false},
-		}},
+		}, MCP_TOOL_READONLY},
 		{"pause", "Pause emulation (break into stepping mode).", {}},
 		{"resume", "Resume emulation from paused/stepping state.", {}},
 		{"step_into", "Step one instruction (into function calls). Must be paused first.", {}},
 		{"save_state", "Save a save state. Writes to the given path, or to a numbered slot.", {
 			{"slot", "number", "Slot to save into (defaults to the emulator's current slot). Ignored when 'path' is given.", false},
 			{"path", "string", "Explicit file to write instead of a slot, e.g. \"/tmp/options.ppst\". Bypasses the slot machinery and its undo copies.", false},
-		}},
+		}, MCP_TOOL_DESTRUCTIVE},
 		{"load_state", "Load a save state, from the given path or from a numbered slot.", {
 			{"slot", "number", "Slot to load from (defaults to the emulator's current slot). Ignored when 'path' is given.", false},
 			{"path", "string", "Explicit file to read instead of a slot.", false},
-		}},
-		{"list_save_states", "List the save state slots for the running game, with their timestamps.", {}},
+		}, MCP_TOOL_DESTRUCTIVE},
+		{"list_save_states", "List the save state slots for the running game, with their timestamps.", {}, MCP_TOOL_READONLY},
 		{"load_game", "Load a game (ISO, CSO, PBP or ELF), replacing whatever is running. Stops the current game first, so this also reloads a file that was rebuilt at the same path.", {
 			{"path", "string", "Path to the game file to load.", true},
-		}},
-		{"unload_game", "Stop the running game and return to the menu.", {}},
-		{"list_threads", "List PSP kernel threads with their status and PC.", {}},
+		}, MCP_TOOL_DESTRUCTIVE},
+		{"unload_game", "Stop the running game and return to the menu.", {}, MCP_TOOL_DESTRUCTIVE},
+		{"list_threads", "List PSP kernel threads with their status and PC.", {}, MCP_TOOL_READONLY},
 		{"set_breakpoint", "Set a CPU execution breakpoint at the given address.", {
 			{"address", "string", "Address to set breakpoint at. Hex with 0x prefix or decimal.", true},
 			{"enabled", "boolean", "Whether the breakpoint is enabled (default true).", false},
@@ -217,11 +227,11 @@ static std::vector<MCPToolDef> GetToolDefs() {
 			{"address", "string", "Start address of the watchpoint. Hex with 0x prefix or decimal.", true},
 			{"size", "number", "Size of the watchpoint range in bytes.", true},
 		}},
-		{"list_breakpoints", "List all CPU breakpoints and memory watchpoints.", {}},
+		{"list_breakpoints", "List all CPU breakpoints and memory watchpoints.", {}, MCP_TOOL_READONLY},
 		{"lookup_symbol", "Look up a symbol name by address, or an address by symbol name.", {
 			{"address", "string", "Address to look up. Hex with 0x prefix or decimal.", false},
 			{"name", "string", "Symbol name to look up.", false},
-		}},
+		}, MCP_TOOL_READONLY},
 		{"press_button", "Hold a PSP button down. It stays held until release_button. Combine buttons with '+' (e.g. \"ltrigger+rtrigger\").", {
 			{"button", "string", "Button name: cross (x), circle (o), square, triangle, up, down, left, right, start, select, ltrigger (l), rtrigger (r).", true},
 		}},
@@ -242,29 +252,29 @@ static std::vector<MCPToolDef> GetToolDefs() {
 			{"x", "number", "Horizontal position, -1 (left) to 1 (right).", false},
 			{"y", "number", "Vertical position, -1 (up) to 1 (down).", false},
 		}},
-		{"get_input_state", "Read which buttons are currently held and where the analog sticks are.", {}},
+		{"get_input_state", "Read which buttons are currently held and where the analog sticks are.", {}, MCP_TOOL_READONLY},
 		{"take_screenshot", "Capture a screenshot of the current PSP display as a PNG image.", {
 			{"type", "string", "Screenshot type: 'display' (default, game output) or 'render' (in-progress render).", false},
-		}},
-		{"list_framebuffers", "List all active virtual framebuffers tracked by the GPU, with VRAM address, dimensions, format, and depth address.", {}},
+		}, MCP_TOOL_READONLY},
+		{"list_framebuffers", "List all active virtual framebuffers tracked by the GPU, with VRAM address, dimensions, format, and depth address.", {}, MCP_TOOL_READONLY},
 		{"get_framebuffer", "Dump a framebuffer as a PNG image. Emulator must be paused.", {
 			{"address", "string", "VRAM address of the framebuffer to dump. Use list_framebuffers to find addresses. Hex with 0x prefix or decimal.", true},
-		}},
-		{"list_hle_modules", "List HLE modules and functions imported by the running game.", {}},
-		{"ge_list_display_lists", "List active GE (GPU) display lists with their status, PC, and stall address.", {}},
+		}, MCP_TOOL_READONLY},
+		{"list_hle_modules", "List HLE modules and functions imported by the running game.", {}, MCP_TOOL_READONLY},
+		{"ge_list_display_lists", "List active GE (GPU) display lists with their status, PC, and stall address.", {}, MCP_TOOL_READONLY},
 		{"ge_disassemble", "Disassemble GE (GPU) display list commands at a given address. Returns human-readable GPU command descriptions.", {
 			{"address", "string", "Start address to disassemble. Hex with 0x prefix or decimal.", true},
 			{"count", "number", "Number of GE commands to disassemble (default 32). Stops early at END command.", false},
-		}},
+		}, MCP_TOOL_READONLY},
 		{"get_gpu_state", "Get the current GE (GPU) rendering state. Returns key register values formatted as human-readable strings, organized by category (flags, lighting, texture, settings).", {
 			{"category", "string", "Category to return: 'flags', 'lighting', 'texture', 'settings', or 'all' (default 'all').", false},
-		}},
+		}, MCP_TOOL_READONLY},
 		{"get_current_texture", "Dump the currently bound GPU texture as a PNG image. Emulator must be paused.", {
 			{"level", "number", "Mipmap level (default 0).", false},
-		}},
-		{"get_depth_buffer", "Dump the current depth buffer as a PNG image. Emulator must be paused.", {}},
-		{"get_stencil_buffer", "Dump the current stencil buffer as a PNG image. Emulator must be paused.", {}},
-		{"get_current_clut", "Dump the current CLUT (Color Lookup Table / palette) as a PNG image. Emulator must be paused.", {}},
+		}, MCP_TOOL_READONLY},
+		{"get_depth_buffer", "Dump the current depth buffer as a PNG image. Emulator must be paused.", {}, MCP_TOOL_READONLY},
+		{"get_stencil_buffer", "Dump the current stencil buffer as a PNG image. Emulator must be paused.", {}, MCP_TOOL_READONLY},
+		{"get_current_clut", "Dump the current CLUT (Color Lookup Table / palette) as a PNG image. Emulator must be paused.", {}, MCP_TOOL_READONLY},
 		{"set_ge_breakpoint", "Set a GE (GPU) breakpoint. Can break on display list address, GE command type, texture address, or render target address.", {
 			{"type", "string", "Breakpoint type: 'address' (display list PC), 'cmd' (GE command byte), 'texture' (texture address), or 'rendertarget' (render target address).", true},
 			{"value", "string", "The value for the breakpoint: address (hex with 0x prefix or decimal) for address/texture/rendertarget, or command number 0-255 for cmd.", true},
@@ -278,11 +288,11 @@ static std::vector<MCPToolDef> GetToolDefs() {
 			{"event", "string", "Event to break on: 'op' (next GE command), 'draw' (next draw call), 'tex' (texture command), 'nontex' (non-texture command), 'frame' (frame boundary), 'vsync', 'prim' (primitive draw), 'curve' (bezier/spline), 'blocktransfer'.", true},
 			{"count", "number", "Number of events to skip before breaking (default 1).", false},
 		}},
-		{"get_gpu_stats", "Get GPU rendering statistics for the current/last frame.", {}},
-		{"get_current_vertices", "Get the transformed vertices for the current draw call. Must be paused at a GE draw command (use set_ge_break_on with 'draw' or 'prim').", {}},
+		{"get_gpu_stats", "Get GPU rendering statistics for the current/last frame.", {}, MCP_TOOL_READONLY},
+		{"get_current_vertices", "Get the transformed vertices for the current draw call. Must be paused at a GE draw command (use set_ge_break_on with 'draw' or 'prim').", {}, MCP_TOOL_READONLY},
 		{"get_gpu_matrices", "Get GPU transformation matrices.", {
 			{"name", "string", "Matrix name: 'world' (4x3), 'view' (4x3), 'projection' (4x4), 'texgen' (4x3), 'bone' (all 8 bone matrices, each 4x3), or 'all' (default).", false},
-		}},
+		}, MCP_TOOL_READONLY},
 	};
 }
 
@@ -2161,24 +2171,121 @@ static std::map<std::string, ToolHandler> &GetToolHandlers() {
 	return handlers;
 }
 
-static std::string HandleInitialize(const JsonGet &params, const std::string &idRaw) {
-	JsonWriter j;
-	j.begin();
-	j.writeString("protocolVersion", "2024-11-05");
+// Protocol revisions. From 2026-07-28 on, MCP is stateless: every request carries its version in
+// params._meta (and, over HTTP, in the MCP-Protocol-Version header), and there is no initialize
+// handshake. Clients of the older revisions open with initialize, which we still answer, so both
+// kinds of client can use the same endpoint. Newest first.
+static const char *const g_modernVersions[] = { "2026-07-28" };
+static const char *const g_legacyVersions[] = { "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05" };
+
+// Error codes the MCP specification allocates from the JSON-RPC server error range.
+static constexpr int kMcpHeaderMismatch = -32020;
+static constexpr int kMcpUnsupportedProtocolVersion = -32022;
+
+static const char *const kMetaProtocolVersion = "io.modelcontextprotocol/protocolVersion";
+static const char *const kMetaClientCapabilities = "io.modelcontextprotocol/clientCapabilities";
+static const char *const kMetaServerInfo = "io.modelcontextprotocol/serverInfo";
+
+// How long clients may cache tools/list and server/discover. The tool set only changes with a new build.
+static constexpr int kCacheTtlMs = 10 * 60 * 1000;
+
+static const char *const kServerInstructions = "PPSSPP PSP Emulator MCP server. Provides tools for inspecting and controlling the emulated PSP. Memory addresses are in PSP address space (user RAM starts at 0x08800000).";
+
+template <size_t N>
+static bool IsOneOf(std::string_view s, const char *const (&list)[N]) {
+	for (const char *item : list) {
+		if (s == item)
+			return true;
+	}
+	return false;
+}
+
+static void WriteServerInfo(JsonWriter &j, const char *name) {
+	j.pushDict(name);
+	j.writeString("name", "ppsspp");
+	j.writeString("version", PPSSPP_GIT_VERSION);
+	j.pop();
+}
+
+static void WriteCapabilities(JsonWriter &j) {
 	j.pushDict("capabilities");
 	j.pushDict("tools");
 	j.pop();
 	j.pop();
-	j.pushDict("serverInfo");
-	j.writeString("name", "ppsspp");
-	j.writeString("version", PPSSPP_GIT_VERSION);
+}
+
+static void WriteSupportedVersions(JsonWriter &j, const char *name) {
+	j.pushArray(name);
+	for (const char *v : g_modernVersions)
+		j.writeString(v);
+	for (const char *v : g_legacyVersions)
+		j.writeString(v);
 	j.pop();
-	j.writeString("instructions", "PPSSPP PSP Emulator MCP server. Provides tools for inspecting and controlling the emulated PSP. Memory addresses are in PSP address space (user RAM starts at 0x08800000).");
+}
+
+// Appends the members of the JSON object 'extra' to the JSON object 'obj'.
+static std::string MergeJsonObjects(const std::string &obj, const std::string &extra) {
+	auto inner = [](const std::string &s) {
+		size_t b = s.find('{');
+		size_t e = s.rfind('}');
+		if (b == std::string::npos || e == std::string::npos || e <= b)
+			return std::string();
+		return std::string(StripSpaces(std::string_view(s).substr(b + 1, e - b - 1)));
+	};
+	std::string a = inner(obj);
+	std::string b = inner(extra);
+	if (a.empty())
+		return "{" + b + "}";
+	if (b.empty())
+		return "{" + a + "}";
+	return "{" + a + "," + b + "}";
+}
+
+// A result for a 2026-07-28 request: every result says it's complete and names the server,
+// and list/discover results say how long they can be cached.
+static std::string MakeModernResult(const std::string &idRaw, const std::string &resultJson, bool cacheable) {
+	JsonWriter j;
+	j.begin();
+	j.writeString("resultType", "complete");
+	if (cacheable) {
+		j.writeInt("ttlMs", kCacheTtlMs);
+		j.writeString("cacheScope", "public");
+	}
+	j.pushDict("_meta");
+	WriteServerInfo(j, kMetaServerInfo);
+	j.pop();
+	j.end();
+	return MakeJsonRpcResult(idRaw, MergeJsonObjects(resultJson, j.str()));
+}
+
+static std::string HandleInitialize(const JsonGet &params, const std::string &idRaw) {
+	// Answer with the client's revision if we speak it, otherwise with the newest handshake-based one.
+	std::string version = g_legacyVersions[0];
+	const JsonNode *requested = params.get("protocolVersion", JSON_STRING);
+	if (requested && IsOneOf(requested->value.toString(), g_legacyVersions))
+		version = requested->value.toString();
+
+	JsonWriter j;
+	j.begin();
+	j.writeString("protocolVersion", version);
+	WriteCapabilities(j);
+	WriteServerInfo(j, "serverInfo");
+	j.writeString("instructions", kServerInstructions);
 	j.end();
 	return MakeJsonRpcResult(idRaw, j.str());
 }
 
-static std::string HandleToolsList(const JsonGet &params, const std::string &idRaw) {
+static std::string HandleDiscover() {
+	JsonWriter j;
+	j.begin();
+	WriteSupportedVersions(j, "supportedVersions");
+	WriteCapabilities(j);
+	j.writeString("instructions", kServerInstructions);
+	j.end();
+	return j.str();
+}
+
+static std::string HandleToolsList() {
 	auto tools = GetToolDefs();
 
 	JsonWriter j;
@@ -2189,125 +2296,246 @@ static std::string HandleToolsList(const JsonGet &params, const std::string &idR
 		j.writeString("name", tool.name);
 		j.writeString("description", tool.description);
 		j.writeRaw("inputSchema", BuildInputSchema(tool));
+		// Everything acts on the local emulator. destructiveHint defaults to true, so spell it out.
+		j.pushDict("annotations");
+		bool readOnly = (tool.flags & MCP_TOOL_READONLY) != 0;
+		j.writeBool("readOnlyHint", readOnly);
+		if (!readOnly)
+			j.writeBool("destructiveHint", (tool.flags & MCP_TOOL_DESTRUCTIVE) != 0);
+		j.writeBool("openWorldHint", false);
+		j.pop();
 		j.pop();
 	}
 	j.pop();
 	j.end();
-	return MakeJsonRpcResult(idRaw, j.str());
+	return j.str();
 }
 
-static std::string HandleToolsCall(const JsonGet &params, const std::string &idRaw) {
-	const char *toolName = params.getStringOrNull("name");
-	if (!toolName) {
+// Runs a tool and returns its result object. If the call itself is malformed, returns a JSON-RPC
+// error response instead and sets *ok to false. (A tool that fails reports isError in its result.)
+static std::string CallTool(const JsonGet &params, const std::string &idRaw, bool *ok) {
+	*ok = false;
+	const JsonNode *nameNode = params.get("name", JSON_STRING);
+	if (!nameNode) {
 		return MakeJsonRpcError(idRaw, kJsonRpcInvalidParams, "Missing tool 'name'.");
 	}
+	const char *toolName = nameNode->value.toString();
 
 	auto &handlers = GetToolHandlers();
 	auto it = handlers.find(toolName);
 	if (it == handlers.end()) {
-		return MakeJsonRpcError(idRaw, kJsonRpcMethodNotFound, std::string("Unknown tool: ") + toolName);
+		return MakeJsonRpcError(idRaw, kJsonRpcInvalidParams, std::string("Unknown tool: ") + toolName);
 	}
 
 	const JsonNode *argsNode = params.get("arguments");
 	JsonGet argsGet = argsNode ? JsonGet(argsNode->value) : JsonGet(JsonValue(JSON_NULL));
 
-	std::string resultJson = it->second(argsGet);
-	return MakeJsonRpcResult(idRaw, resultJson);
+	*ok = true;
+	return it->second(argsGet);
 }
 
-static std::string HandlePing(const JsonGet &params, const std::string &idRaw) {
-	return MakeJsonRpcResult(idRaw, "{}");
+static void WriteJsonResponse(const http::ServerRequest &request, int status, const std::string &body) {
+	request.WriteHttpResponseHeader("1.1", status, body.size(), "application/json");
+	request.Out()->Push(body);
+}
+
+static std::string GetRequestHeader(const http::ServerRequest &request, const char *lowercaseName, bool *present) {
+	std::string value;
+	*present = request.Header().GetOther(lowercaseName, &value);
+	return std::string(StripSpaces(value));
+}
+
+// Mcp-Name and Mcp-Param-* values that aren't plain ASCII arrive as =?base64?...?=.
+static std::string DecodeMcpHeaderValue(const std::string &value) {
+	if (startsWith(value, "=?base64?") && endsWith(value, "?=") && value.size() >= 11) {
+		std::vector<uint8_t> decoded = Base64Decode(value.data() + 9, value.size() - 11);
+		return std::string(decoded.begin(), decoded.end());
+	}
+	return value;
+}
+
+// Guards against DNS rebinding: a web page must not be able to drive the emulator. Requests without
+// an Origin (Claude Code, curl, ...) are fine; browsers must come from the machine itself.
+static bool IsAllowedOrigin(const std::string &origin) {
+	size_t hostStart = origin.find("://");
+	if (hostStart == std::string::npos)
+		return false;
+	std::string host = origin.substr(hostStart + 3);
+	if (startsWith(host, "[")) {
+		size_t close = host.find(']');
+		host = close == std::string::npos ? "" : host.substr(0, close + 1);
+	} else {
+		host = host.substr(0, host.find_first_of(":/"));
+	}
+	return equalsNoCase(host, "localhost") || host == "127.0.0.1" || host == "[::1]";
+}
+
+// A 2026-07-28 request: validate the version and the headers mirroring the body, then dispatch.
+static void HandleModernRequest(const http::ServerRequest &request, const char *method, const std::string &idRaw, const JsonGet &params, const JsonGet &meta, const std::string &version) {
+	bool hasHeader = false;
+	std::string headerVersion = GetRequestHeader(request, "mcp-protocol-version", &hasHeader);
+	if (!hasHeader || headerVersion != version) {
+		std::string msg = hasHeader ? "Header mismatch: MCP-Protocol-Version header value '" + headerVersion + "' does not match body value '" + version + "'" : "Missing MCP-Protocol-Version header.";
+		WriteJsonResponse(request, 400, MakeJsonRpcError(idRaw, kMcpHeaderMismatch, msg));
+		return;
+	}
+
+	if (!IsOneOf(version, g_modernVersions)) {
+		JsonWriter data;
+		data.begin();
+		WriteSupportedVersions(data, "supported");
+		data.writeString("requested", version);
+		data.end();
+		WriteJsonResponse(request, 400, MakeJsonRpcError(idRaw, kMcpUnsupportedProtocolVersion, "Unsupported protocol version", data.str()));
+		return;
+	}
+
+	bool hasMethodHeader = false;
+	std::string methodHeader = GetRequestHeader(request, "mcp-method", &hasMethodHeader);
+	if (!hasMethodHeader || methodHeader != method) {
+		std::string msg = hasMethodHeader ? "Header mismatch: Mcp-Method header value '" + methodHeader + "' does not match body value '" + method + "'" : "Missing Mcp-Method header.";
+		WriteJsonResponse(request, 400, MakeJsonRpcError(idRaw, kMcpHeaderMismatch, msg));
+		return;
+	}
+
+	if (!strcmp(method, "tools/call")) {
+		bool hasNameHeader = false;
+		std::string nameHeader = DecodeMcpHeaderValue(GetRequestHeader(request, "mcp-name", &hasNameHeader));
+		const JsonNode *nameNode = params.get("name", JSON_STRING);
+		std::string bodyName = nameNode ? nameNode->value.toString() : "";
+		if (!hasNameHeader || !nameNode || nameHeader != bodyName) {
+			std::string msg = hasNameHeader ? "Header mismatch: Mcp-Name header value '" + nameHeader + "' does not match body value '" + bodyName + "'" : "Missing Mcp-Name header.";
+			WriteJsonResponse(request, 400, MakeJsonRpcError(idRaw, kMcpHeaderMismatch, msg));
+			return;
+		}
+	}
+
+	if (!meta.get(kMetaClientCapabilities, JSON_OBJECT)) {
+		WriteJsonResponse(request, 400, MakeJsonRpcError(idRaw, kJsonRpcInvalidParams, std::string("Missing _meta field '") + kMetaClientCapabilities + "'."));
+		return;
+	}
+
+	if (!strcmp(method, "server/discover")) {
+		WriteJsonResponse(request, 200, MakeModernResult(idRaw, HandleDiscover(), true));
+	} else if (!strcmp(method, "tools/list")) {
+		WriteJsonResponse(request, 200, MakeModernResult(idRaw, HandleToolsList(), true));
+	} else if (!strcmp(method, "tools/call")) {
+		bool ok;
+		std::string result = CallTool(params, idRaw, &ok);
+		WriteJsonResponse(request, 200, ok ? MakeModernResult(idRaw, result, false) : result);
+	} else {
+		WriteJsonResponse(request, 404, MakeJsonRpcError(idRaw, kJsonRpcMethodNotFound, std::string("Method not found: ") + method));
+	}
+}
+
+// A request from a client that opened with initialize (protocol 2025-11-25 and earlier).
+static void HandleLegacyRequest(const http::ServerRequest &request, const char *method, const std::string &idRaw, const JsonGet &params) {
+	// 2025-06-18 on send the negotiated version as a header; older clients send none.
+	bool hasHeader = false;
+	std::string headerVersion = GetRequestHeader(request, "mcp-protocol-version", &hasHeader);
+	if (hasHeader && strcmp(method, "initialize") != 0 && !IsOneOf(headerVersion, g_legacyVersions)) {
+		if (IsOneOf(headerVersion, g_modernVersions)) {
+			WriteJsonResponse(request, 400, MakeJsonRpcError(idRaw, kJsonRpcInvalidParams, std::string("Missing _meta field '") + kMetaProtocolVersion + "'."));
+		} else {
+			JsonWriter data;
+			data.begin();
+			WriteSupportedVersions(data, "supported");
+			data.writeString("requested", headerVersion);
+			data.end();
+			WriteJsonResponse(request, 400, MakeJsonRpcError(idRaw, kMcpUnsupportedProtocolVersion, "Unsupported protocol version", data.str()));
+		}
+		return;
+	}
+
+	std::string response;
+	if (!strcmp(method, "initialize")) {
+		response = HandleInitialize(params, idRaw);
+	} else if (!strcmp(method, "ping")) {
+		response = MakeJsonRpcResult(idRaw, "{}");
+	} else if (!strcmp(method, "tools/list")) {
+		response = MakeJsonRpcResult(idRaw, HandleToolsList());
+	} else if (!strcmp(method, "tools/call")) {
+		bool ok;
+		std::string result = CallTool(params, idRaw, &ok);
+		response = ok ? MakeJsonRpcResult(idRaw, result) : result;
+	} else if (!strcmp(method, "server/discover")) {
+		// Not a handshake-era method, and a modern client would have sent _meta.
+		WriteJsonResponse(request, 400, MakeJsonRpcError(idRaw, kJsonRpcInvalidParams, std::string("Missing _meta field '") + kMetaProtocolVersion + "'."));
+		return;
+	} else {
+		response = MakeJsonRpcError(idRaw, kJsonRpcMethodNotFound, std::string("Unknown method: ") + method);
+	}
+	WriteJsonResponse(request, 200, response);
 }
 
 static void HandleMCPRequest(const http::ServerRequest &request) {
 	SetCurrentThreadName("MCPHandler");
 
-	if (request.Method() == http::RequestHeader::GET) {
-		// SSE stream - not supported
-		request.WriteHttpResponseHeader("1.1", 405, -1, "text/plain");
-		request.Out()->Push("SSE streams not supported. Use POST.\r\n");
+	bool hasOrigin = false;
+	std::string origin = GetRequestHeader(request, "origin", &hasOrigin);
+	if (hasOrigin && !IsAllowedOrigin(origin)) {
+		WriteJsonResponse(request, 403, MakeJsonRpcError("null", kJsonRpcInvalidRequest, "Origin not allowed."));
 		return;
 	}
 
 	if (request.Method() != http::RequestHeader::POST) {
-		request.WriteHttpResponseHeader("1.1", 405, -1, "text/plain");
-		request.Out()->Push("Method not allowed.\r\n");
+		// No standalone SSE stream (GET) and no sessions to DELETE: every message is a POST.
+		request.WriteHttpResponseHeader("1.1", 405, -1, "text/plain", "Allow: POST\r\n");
+		request.Out()->Push("Method not allowed. Use POST.\r\n");
 		return;
 	}
 
 	int contentLength = request.Header().content_length;
 	if (contentLength <= 0 || contentLength > 1024 * 1024) {
-		request.WriteHttpResponseHeader("1.1", 400, -1, "application/json");
-		std::string err = MakeJsonRpcError("null", kJsonRpcParseError, "Invalid or missing Content-Length.");
-		request.Out()->Push(err);
+		WriteJsonResponse(request, 400, MakeJsonRpcError("null", kJsonRpcParseError, "Invalid or missing Content-Length."));
 		return;
 	}
 
 	std::string body(contentLength, '\0');
 	if (!request.In()->TakeExact(body.data(), contentLength)) {
-		request.WriteHttpResponseHeader("1.1", 400, -1, "application/json");
-		std::string err = MakeJsonRpcError("null", kJsonRpcParseError, "Failed to read request body.");
-		request.Out()->Push(err);
+		WriteJsonResponse(request, 400, MakeJsonRpcError("null", kJsonRpcParseError, "Failed to read request body."));
 		return;
 	}
 
 	JsonReader reader(body.c_str(), body.size());
 	if (!reader.ok()) {
-		request.WriteHttpResponseHeader("1.1", 400, -1, "application/json");
-		std::string err = MakeJsonRpcError("null", kJsonRpcParseError, "Invalid JSON.");
-		request.Out()->Push(err);
+		WriteJsonResponse(request, 400, MakeJsonRpcError("null", kJsonRpcParseError, "Invalid JSON."));
 		return;
 	}
 
 	const JsonGet root = reader.root();
 	if (!root) {
-		request.WriteHttpResponseHeader("1.1", 400, -1, "application/json");
-		std::string err = MakeJsonRpcError("null", kJsonRpcInvalidRequest, "Expected JSON object.");
-		request.Out()->Push(err);
+		WriteJsonResponse(request, 400, MakeJsonRpcError("null", kJsonRpcInvalidRequest, "Expected JSON object."));
 		return;
 	}
 
-	const char *method = root.getStringOrNull("method");
-	if (!method) {
-		request.WriteHttpResponseHeader("1.1", 400, -1, "application/json");
-		std::string err = MakeJsonRpcError("null", kJsonRpcInvalidRequest, "Missing 'method'.");
-		request.Out()->Push(err);
+	const JsonNode *methodNode = root.get("method", JSON_STRING);
+	if (!methodNode) {
+		WriteJsonResponse(request, 400, MakeJsonRpcError("null", kJsonRpcInvalidRequest, "Missing 'method'."));
 		return;
 	}
+	const char *method = methodNode->value.toString();
 
-	std::string idRaw;
 	const JsonNode *idNode = root.get("id");
-	if (idNode) {
-		idRaw = json::json_stringify(idNode);
-	}
-
-	bool isNotification = !idNode;
-
-	if (isNotification) {
-		// notifications/initialized, notifications/cancelled, etc.
+	if (!idNode) {
+		// A notification (notifications/initialized, notifications/cancelled, ...). Nothing to answer.
 		request.WriteHttpResponseHeader("1.1", 202, 0, "application/json");
 		return;
 	}
-
-	std::string response;
+	std::string idRaw = json::json_stringify(idNode);
 
 	const JsonNode *paramsNode = root.get("params");
 	JsonGet params = paramsNode ? JsonGet(paramsNode->value) : JsonGet(JsonValue(JSON_NULL));
+	const JsonNode *metaNode = params.get("_meta", JSON_OBJECT);
+	JsonGet meta = metaNode ? JsonGet(metaNode->value) : JsonGet(JsonValue(JSON_NULL));
+	const JsonNode *versionNode = meta.get(kMetaProtocolVersion, JSON_STRING);
 
-	if (strcmp(method, "initialize") == 0) {
-		response = HandleInitialize(params, idRaw);
-	} else if (strcmp(method, "ping") == 0) {
-		response = HandlePing(params, idRaw);
-	} else if (strcmp(method, "tools/list") == 0) {
-		response = HandleToolsList(params, idRaw);
-	} else if (strcmp(method, "tools/call") == 0) {
-		response = HandleToolsCall(params, idRaw);
+	// The request's own _meta decides the era. initialize is always the handshake.
+	if (versionNode && strcmp(method, "initialize") != 0) {
+		HandleModernRequest(request, method, idRaw, params, meta, versionNode->value.toString());
 	} else {
-		response = MakeJsonRpcError(idRaw, kJsonRpcMethodNotFound, std::string("Unknown method: ") + method);
+		HandleLegacyRequest(request, method, idRaw, params);
 	}
-
-	request.WriteHttpResponseHeader("1.1", 200, response.size(), "application/json");
-	request.Out()->Push(response);
 }
 
 static void HandleMCPFallback(const http::ServerRequest &request) {

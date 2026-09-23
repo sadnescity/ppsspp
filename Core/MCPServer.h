@@ -18,7 +18,8 @@
 #pragma once
 
 // MCP (Model Context Protocol) server for PPSSPP.
-// Implements the Streamable HTTP transport with JSON-RPC 2.0.
+// Implements the Streamable HTTP transport with JSON-RPC 2.0: MCP 2026-07-28 (stateless,
+// version in every request) and, for older clients, the initialize handshake of 2024-11-05 to 2025-11-25.
 // Provides tools for inspecting and controlling the emulator from
 // AI coding assistants like Claude Code.
 
