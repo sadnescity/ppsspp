@@ -486,8 +486,9 @@ u32 IRInterpret(MIPSState *mips, const IRInst *inst) {
 
 #if PPSSPP_ARCH(SSE2)
 			__m128i src = _mm_loadu_si128((__m128i *) & mips->fi[inst->src1]);
-			// Shift each 32-bit lane right by 24 bits. Then left by 1. This matches the rather weird behavior.
-			src = _mm_slli_epi32(_mm_srli_epi32(src, 24), 1);
+			// Shift each 32-bit lane left by 1, then take the top byte - that is, (v >> 23) & 0xFF.
+			// Shifting right by 24 first would drop bit 23.
+			src = _mm_srli_epi32(_mm_slli_epi32(src, 1), 24);
 			// Pack 32-bit lanes to 16-bit, then 16-bit to 8-bit
 			// This moves our target bytes to the bottom of the XMM register
 			src = _mm_packs_epi32(src, src);
@@ -772,8 +773,9 @@ u32 IRInterpret(MIPSState *mips, const IRInst *inst) {
 			s32 numerator = (s32)mips->r[inst->src1];
 			s32 denominator = (s32)mips->r[inst->src2];
 			if (numerator == (s32)0x80000000 && denominator == -1) {
+				// The one overflow. Hardware leaves the remainder at zero (cpu/cpu_alu/cpu_div).
 				mips->lo = 0x80000000;
-				mips->hi = -1;
+				mips->hi = 0;
 			} else if (denominator != 0) {
 				mips->lo = (u32)(numerator / denominator);
 				mips->hi = (u32)(numerator % denominator);
@@ -877,8 +879,15 @@ u32 IRInterpret(MIPSState *mips, const IRInst *inst) {
 			mips->f[inst->dest] = fabsf(mips->f[inst->src1]);
 			break;
 		case IROp::FSqrt:
-			mips->f[inst->dest] = sqrtf(mips->f[inst->src1]);
+		{
+			float src = mips->f[inst->src1];
+			mips->f[inst->dest] = sqrtf(src);
+			// A negative input gives a positive NaN, not the host's (cpu/fpu/roundmode).
+			if (src < 0.0f) {
+				mips->fi[inst->dest] = 0x7FC00000;
+			}
 			break;
+		}
 		case IROp::FNeg:
 			mips->f[inst->dest] = -mips->f[inst->src1];
 			break;
@@ -892,10 +901,10 @@ u32 IRInterpret(MIPSState *mips, const IRInst *inst) {
 
 		case IROp::FSign:
 		{
-			// Bitwise trickery
+			// Bitwise trickery. Denormals give zero, as on the hardware.
 			u32 val;
 			memcpy(&val, &mips->f[inst->src1], sizeof(u32));
-			if (val == 0 || val == 0x80000000)
+			if ((val & 0x7F800000) == 0)
 				mips->f[inst->dest] = 0.0f;
 			else if ((val >> 31) == 0)
 				mips->f[inst->dest] = 1.0f;
@@ -905,7 +914,8 @@ u32 IRInterpret(MIPSState *mips, const IRInst *inst) {
 		}
 
 		case IROp::FpCondFromReg:
-			mips->fpcond = mips->r[inst->dest];
+			// Note: the register is in src1, see the "_G" meta - the native backends read it there.
+			mips->fpcond = mips->r[inst->src1];
 			break;
 		case IROp::FpCondToReg:
 			mips->r[inst->dest] = mips->fpcond;
@@ -925,58 +935,17 @@ u32 IRInterpret(MIPSState *mips, const IRInst *inst) {
 			mips->r[inst->dest] = mips->vfpuCtrl[inst->src1];
 			break;
 		case IROp::FRound:
-		{
-			float value = mips->f[inst->src1];
-			if (my_isnanorinf(value)) {
-				mips->fi[inst->dest] = my_isinf(value) && value < 0.0f ? -2147483648LL : 2147483647LL;
-				break;
-			} else {
-				mips->fs[inst->dest] = (int)round_ieee_754(value);
-			}
+			mips->fs[inst->dest] = SaturatedFloatToInt(round_ieee_754(mips->f[inst->src1]));
 			break;
-		}
 		case IROp::FTrunc:
-		{
-			float value = mips->f[inst->src1];
-			if (my_isnanorinf(value)) {
-				mips->fi[inst->dest] = my_isinf(value) && value < 0.0f ? -2147483648LL : 2147483647LL;
-				break;
-			} else {
-				if (value >= 0.0f) {
-					mips->fs[inst->dest] = (int)floorf(value);
-					// Overflow, but it was positive.
-					if (mips->fs[inst->dest] == -2147483648LL) {
-						mips->fs[inst->dest] = 2147483647LL;
-					}
-				} else {
-					// Overflow happens to be the right value anyway.
-					mips->fs[inst->dest] = (int)ceilf(value);
-				}
-				break;
-			}
-		}
+			mips->fs[inst->dest] = SaturatedFloatToInt(truncf(mips->f[inst->src1]));
+			break;
 		case IROp::FCeil:
-		{
-			float value = mips->f[inst->src1];
-			if (my_isnanorinf(value)) {
-				mips->fi[inst->dest] = my_isinf(value) && value < 0.0f ? -2147483648LL : 2147483647LL;
-				break;
-			} else {
-				mips->fs[inst->dest] = (int)ceilf(value);
-			}
+			mips->fs[inst->dest] = SaturatedFloatToInt(ceilf(mips->f[inst->src1]));
 			break;
-		}
 		case IROp::FFloor:
-		{
-			float value = mips->f[inst->src1];
-			if (my_isnanorinf(value)) {
-				mips->fi[inst->dest] = my_isinf(value) && value < 0.0f ? -2147483648LL : 2147483647LL;
-				break;
-			} else {
-				mips->fs[inst->dest] = (int)floorf(value);
-			}
+			mips->fs[inst->dest] = SaturatedFloatToInt(floorf(mips->f[inst->src1]));
 			break;
-		}
 		case IROp::FCmp:
 			switch (inst->dest) {
 			case IRFpCompareMode::False:
@@ -1016,16 +985,12 @@ u32 IRInterpret(MIPSState *mips, const IRInst *inst) {
 		case IROp::FCvtWS:
 		{
 			float src = mips->f[inst->src1];
-			if (my_isnanorinf(src)) {
-				mips->fs[inst->dest] = my_isinf(src) && src < 0.0f ? -2147483648LL : 2147483647LL;
-				break;
-			}
 			// TODO: Inline assembly to use here would be better.
 			switch (IRRoundMode(mips->fcr31 & 3)) {
-			case IRRoundMode::RINT_0: mips->fs[inst->dest] = (int)round_ieee_754(src); break;
-			case IRRoundMode::CAST_1: mips->fs[inst->dest] = (int)src; break;
-			case IRRoundMode::CEIL_2: mips->fs[inst->dest] = (int)ceilf(src); break;
-			case IRRoundMode::FLOOR_3: mips->fs[inst->dest] = (int)floorf(src); break;
+			case IRRoundMode::RINT_0: mips->fs[inst->dest] = SaturatedFloatToInt(round_ieee_754(src)); break;
+			case IRRoundMode::CAST_1: mips->fs[inst->dest] = SaturatedFloatToInt(truncf(src)); break;
+			case IRRoundMode::CEIL_2: mips->fs[inst->dest] = SaturatedFloatToInt(ceilf(src)); break;
+			case IRRoundMode::FLOOR_3: mips->fs[inst->dest] = SaturatedFloatToInt(floorf(src)); break;
 			}
 			break; //cvt.w.s
 		}

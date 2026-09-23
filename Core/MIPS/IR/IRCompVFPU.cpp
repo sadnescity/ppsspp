@@ -138,16 +138,24 @@ namespace MIPSComp {
 		return true;
 	}
 
+	// True if the prefix only touches lanes the op has. A position past the size may only be the
+	// identity, and a position within it may not name a lane past it (which zeroes the result lane
+	// on hardware, see cpu/vfpu/prefix_ctrl - the interpreter handles that).
 	static bool IsPrefixWithinSize(u32 prefix, VectorSize sz) {
 		int n = GetNumVectorElements(sz);
-		for (int i = n; i < 4; i++) {
+		for (int i = 0; i < 4; i++) {
 			int regnum = (prefix >> (i * 2)) & 3;
 			int abs = (prefix >> (8 + i)) & 1;
 			int negate = (prefix >> (16 + i)) & 1;
 			int constants = (prefix >> (12 + i)) & 1;
-			if (regnum >= n && !constants) {
+			if (constants) {
+				continue;
+			}
+			if (i >= n) {
 				if (abs || negate || regnum != i)
 					return false;
+			} else if (regnum >= n) {
+				return false;
 			}
 		}
 
@@ -971,7 +979,7 @@ namespace MIPSComp {
 		}
 
 		if (type == VecDo3Op::VSGE || type == VecDo3Op::VSLT) {
-			ir.Write(IROp::FpCondFromReg, IRTEMP_0);
+			ir.Write(IROp::FpCondFromReg, 0, IRTEMP_0);
 		}
 
 		for (int i = 0; i < n; i++) {
@@ -1281,8 +1289,11 @@ namespace MIPSComp {
 			} else if ((imm - 128) < VFPU_CTRL_MAX) {
 				u32 mask;
 				if (GetVFPUCtrlMask(imm - 128, &mask)) {
-					if (mask != 0xFFFFFFFF) {
+					u32 setBits = GetVFPUCtrlSetBits(imm - 128);
+					if (mask != 0xFFFFFFFF || setBits != 0) {
 						ir.Write(IROp::AndConst, IRTEMP_0, rt, 0, mask);
+						if (setBits != 0)
+							ir.Write(IROp::OrConst, IRTEMP_0, IRTEMP_0, 0, setBits);
 						ir.Write(IROp::SetCtrlVFPUReg, imm - 128, IRTEMP_0);
 					} else {
 						ir.Write(IROp::SetCtrlVFPUReg, imm - 128, rt);
@@ -1318,6 +1329,14 @@ namespace MIPSComp {
 		int vd = _VD;
 		int imm = (op >> 8) & 0x7F;
 		if (imm < VFPU_CTRL_MAX) {
+			switch (imm) {
+			case VFPU_CTRL_DPREFIX:
+			case VFPU_CTRL_SPREFIX:
+			case VFPU_CTRL_TPREFIX:
+				// In case we have a saved prefix.
+				FlushPrefixV();
+				break;
+			}
 			ir.Write(IROp::VfpuCtrlToReg, IRTEMP_0, imm);
 			ir.Write(IROp::FMovFromGPR, vfpuBase + voffset[vd], IRTEMP_0);
 		} else {
@@ -1336,9 +1355,12 @@ namespace MIPSComp {
 		if (imm < VFPU_CTRL_MAX) {
 			u32 mask;
 			if (GetVFPUCtrlMask(imm, &mask)) {
-				if (mask != 0xFFFFFFFF) {
+				u32 setBits = GetVFPUCtrlSetBits(imm);
+				if (mask != 0xFFFFFFFF || setBits != 0) {
 					ir.Write(IROp::FMovToGPR, IRTEMP_0, vfpuBase + voffset[imm]);
 					ir.Write(IROp::AndConst, IRTEMP_0, IRTEMP_0, 0, mask);
+					if (setBits != 0)
+						ir.Write(IROp::OrConst, IRTEMP_0, IRTEMP_0, 0, setBits);
 					ir.Write(IROp::SetCtrlVFPUReg, imm, IRTEMP_0);
 				} else {
 					ir.Write(IROp::SetCtrlVFPUFReg, imm, vfpuBase + voffset[vs]);
@@ -1846,6 +1868,14 @@ namespace MIPSComp {
 		memcpy(tempregs, dregs, sizeof(dregs));
 
 		int nOut = GetNumVectorElements(outsize);
+
+		// The first output may be a source of the second (vi2s.q C002, C000), so pack into temps
+		// then. No S prefix here, so its temps are free.
+		if (!IsOverlapSafe(nOut, dregs, GetNumVectorElements(sz), sregs)) {
+			for (int i = 0; i < nOut; i++) {
+				tempregs[i] = IRVTEMP_PFX_S + i;
+			}
+		}
 
 		// If src registers aren't contiguous, make them.
 		if (!IsVec2(sz, sregs) && !IsVec4(sz, sregs)) {

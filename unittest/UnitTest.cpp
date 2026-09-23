@@ -107,6 +107,8 @@
 #include "Core/FileSystems/ISOFileSystem.h"
 #include "Core/MemMap.h"
 #include "Core/KeyMap.h"
+#include "Core/ControlMapper.h"
+#include "Core/HLE/sceCtrl.h"
 #include "Core/Util/PathUtil.h"
 #include "Core/MIPS/MIPSVFPUUtils.h"
 #include "GPU/Common/TextureDecoder.h"
@@ -1115,6 +1117,27 @@ static bool ValidateAllocator(BlockAllocator &a, u32 rangeStart, u32 rangeSize) 
 	return true;
 }
 
+// Writes one allocator's state and reads it back into another, the way a savestate does.
+// Returns false if either direction reported an error.
+static bool SaveLoadAllocator(BlockAllocator &from, BlockAllocator &to) {
+	std::vector<u8> buffer(64 * 1024);
+	u8 *writePtr = buffer.data();
+	PointerWrap pw(&writePtr, PointerWrap::MODE_WRITE);
+	from.DoState(pw);
+	if (pw.Failed())
+		return false;
+	const size_t written = (size_t)(writePtr - buffer.data());
+
+	u8 *readPtr = buffer.data();
+	PointerWrap pr(&readPtr, PointerWrap::MODE_READ);
+	pr.SetReadEnd(buffer.data() + written);
+	to.DoState(pr);
+	if (pr.Failed())
+		return false;
+	// Both sides must have walked exactly the same number of bytes.
+	return (size_t)(readPtr - buffer.data()) == written;
+}
+
 bool TestBlockAllocator() {
 	const u32 kStart = 0x08800000;
 	const u32 kSize = 0x00100000;  // 1MB
@@ -1424,6 +1447,45 @@ bool TestBlockAllocator() {
 		EXPECT_EQ_INT((int)a.GetTotalFreeBytes(), (int)kSize);
 		EXPECT_EQ_INT((int)a.GetLargestFreeBlockSize(), (int)kSize);
 		EXPECT_TRUE(ValidateAllocator(a, kStart, kSize));
+	}
+
+	// Savestates. An allocator that nothing has Init'd yet has no blocks at all, and that has to
+	// survive a round trip as readily as a populated one - sceVideocodec saves an allocator for
+	// memory no game has asked for until it plays a video.
+	{
+		BlockAllocator empty(kGrain);
+		BlockAllocator loaded(kGrain);
+		loaded.Init(kStart, kSize, false);  // starts populated, to prove the load clears it
+		EXPECT_TRUE(SaveLoadAllocator(empty, loaded));
+		EXPECT_EQ_INT((int)loaded.GetTotalFreeBytes(), 0);
+		EXPECT_EQ_INT((int)loaded.GetLargestFreeBlockSize(), 0);
+		EXPECT_FALSE(loaded.IsBlockFree(kStart));
+
+		// And an empty one can be Init'd afterwards and behave normally.
+		loaded.Init(kStart, kSize, false);
+		EXPECT_TRUE(ValidateAllocator(loaded, kStart, kSize));
+	}
+
+	{
+		BlockAllocator a(kGrain);
+		a.Init(kStart, kSize, false);
+		u32 size1 = 0x1000, size2 = 0x2000;
+		const u32 a1 = a.Alloc(size1, false, "saved1");
+		const u32 a2 = a.Alloc(size2, true, "saved2");
+
+		BlockAllocator b(kGrain);
+		EXPECT_TRUE(SaveLoadAllocator(a, b));
+		EXPECT_TRUE(ValidateAllocator(b, kStart, kSize));
+		EXPECT_EQ_INT((int)b.GetTotalFreeBytes(), (int)a.GetTotalFreeBytes());
+		EXPECT_EQ_INT((int)b.GetLargestFreeBlockSize(), (int)a.GetLargestFreeBlockSize());
+		EXPECT_FALSE(b.IsBlockFree(a1));
+		EXPECT_FALSE(b.IsBlockFree(a2));
+		EXPECT_EQ_STR(std::string(b.GetBlockTag(a1)), std::string("saved1"));
+		EXPECT_EQ_STR(std::string(b.GetBlockTag(a2)), std::string("saved2"));
+		// The loaded copy is a working allocator, not just a readable snapshot.
+		EXPECT_TRUE(b.Free(a1));
+		EXPECT_TRUE(b.Free(a2));
+		EXPECT_EQ_INT((int)b.GetLargestFreeBlockSize(), (int)kSize);
 	}
 
 	return true;
@@ -2236,7 +2298,15 @@ static bool TestPath() {
 	EXPECT_EQ_INT((Path("") / "/etc/passwd").empty(), false);
 
 	EXPECT_EQ_STR(Path("foo.bar/hello").GetFileExtension(), std::string());
-	EXPECT_EQ_STR(Path("foo.bar/hello.txt").WithReplacedExtension(".txt", ".html").ToString(), std::string("foo.bar/hello.html"));
+	Path replaced("unset");
+	EXPECT_EQ_INT(Path("foo.bar/hello.txt").WithReplacedExtension(".txt", ".html", &replaced), true);
+	EXPECT_EQ_STR(replaced.ToString(), std::string("foo.bar/hello.html"));
+	// The extension has to actually be there. This used to hand back "foo.bar/hello.txt", so a
+	// caller asking for the .html next to it would have been pointed at the .txt itself.
+	EXPECT_EQ_INT(Path("foo.bar/hello.txt").WithReplacedExtension(".png", ".html", &replaced), false);
+	EXPECT_EQ_STR(replaced.ToString(), std::string("foo.bar/hello.html"));  // Untouched by the failure.
+	// Only the trailing extension counts - a dot earlier in the name isn't one.
+	EXPECT_EQ_INT(Path("foo.txt/hello").WithReplacedExtension(".txt", ".html", &replaced), false);
 
 	EXPECT_EQ_STR(Path("C:\\Yo").NavigateUp().ToString(), std::string("C:"));
 #if PPSSPP_PLATFORM(WINDOWS)
@@ -2447,6 +2517,77 @@ bool TestInputMapping() {
 	return true;
 }
 
+// Records what the ControlMapper tells us, so a test can check it.
+class TestControlListener : public ControlListener {
+public:
+	void OnVKey(VirtKey vkey, bool down) override {
+		vkeyDown[vkey] = down;
+	}
+	void UpdatePSPButtons(uint32_t buttonMask, uint32_t changedMask) override {
+		buttons = (buttons & ~changedMask) | buttonMask;
+	}
+	uint32_t buttons = 0;
+	std::map<VirtKey, bool> vkeyDown;
+};
+
+static bool SendKey(ControlMapper *mapper, int keyCode, bool down) {
+	KeyInput key{};
+	key.deviceId = DEVICE_ID_PAD_0;
+	key.keyCode = (InputKeyCode)keyCode;
+	key.flags = down ? KeyInputFlags::DOWN : KeyInputFlags::UP;
+	return mapper->Key(key);
+}
+
+// A mapping shouldn't fire when a longer mapping sharing an input with it is held. See #20621.
+bool TestComboSuppression() {
+	using KeyMap::MultiInputMapping;
+
+	InputMapping a(DEVICE_ID_PAD_0, NKCODE_BUTTON_1);
+	InputMapping b(DEVICE_ID_PAD_0, NKCODE_BUTTON_2);
+
+	KeyMap::ClearAllMappings();
+	KeyMap::SetInputMapping(CTRL_CIRCLE, MultiInputMapping(a), true);
+	KeyMap::SetInputMapping(CTRL_SQUARE, MultiInputMapping(b), true);
+	MultiInputMapping combo(a);
+	combo.mappings.push_back(b);
+	KeyMap::SetInputMapping(VIRTKEY_PAUSE, combo, true);
+
+	TestControlListener listener;
+	ControlMapper mapper;
+	mapper.AddListener(&listener);
+
+	// A on its own presses Circle.
+	SendKey(&mapper, NKCODE_BUTTON_1, true);
+	EXPECT_EQ_INT((int)(listener.buttons & CTRL_CIRCLE), (int)CTRL_CIRCLE);
+	EXPECT_FALSE(listener.vkeyDown[VIRTKEY_PAUSE]);
+
+	// Adding B completes the combo, so Circle lets go and Square never presses.
+	SendKey(&mapper, NKCODE_BUTTON_2, true);
+	EXPECT_TRUE(listener.vkeyDown[VIRTKEY_PAUSE]);
+	EXPECT_EQ_INT((int)(listener.buttons & CTRL_CIRCLE), 0);
+	EXPECT_EQ_INT((int)(listener.buttons & CTRL_SQUARE), 0);
+
+	// Letting go of B ends the combo, and since A is still held, Circle comes back.
+	SendKey(&mapper, NKCODE_BUTTON_2, false);
+	EXPECT_FALSE(listener.vkeyDown[VIRTKEY_PAUSE]);
+	EXPECT_EQ_INT((int)(listener.buttons & CTRL_CIRCLE), (int)CTRL_CIRCLE);
+	EXPECT_EQ_INT((int)(listener.buttons & CTRL_SQUARE), 0);
+
+	// And releasing A leaves nothing pressed.
+	SendKey(&mapper, NKCODE_BUTTON_1, false);
+	EXPECT_EQ_INT((int)(listener.buttons & (CTRL_CIRCLE | CTRL_SQUARE)), 0);
+
+	// B on its own still presses Square - suppression only applies while the combo is held.
+	SendKey(&mapper, NKCODE_BUTTON_2, true);
+	EXPECT_EQ_INT((int)(listener.buttons & CTRL_SQUARE), (int)CTRL_SQUARE);
+	EXPECT_FALSE(listener.vkeyDown[VIRTKEY_PAUSE]);
+	SendKey(&mapper, NKCODE_BUTTON_2, false);
+
+	mapper.RemoveListener(&listener);
+	KeyMap::ClearAllMappings();
+	return true;
+}
+
 bool TestEscapeMenuString() {
 	char c;
 	std::string temp = UnescapeMenuString("&File", &c);
@@ -2623,88 +2764,6 @@ bool TestSIMD() {
 	return true;
 }
 
-static void PrintFloats(const float *f, int count) {
-	for (int i = 0; i < count; i++) {
-		printf("%.1ff, ", f[i]);
-	}
-	printf("\n");
-}
-
-static bool CompareFloats(const float *values, const float *known_good, int count, int line) {
-	int wrongCount = 0;
-
-	for (int i = 0; i < count; i++) {
-		if (values[i] != known_good[i]) {
-			wrongCount++;
-		}
-	}
-
-	if (wrongCount > 0) {
-		for (int i = 0; i < count; i++) {
-			bool wrong = values[i] != known_good[i];
-			printf("%d: %0.3f vs %0.3f %s\n", i + 1, values[i], known_good[i], wrong ? "!! MISMATCH" : "");
-		}
-		printf("At UnitTest.cpp:%d: %d / %d were wrong\n", line, wrongCount, count);
-		return false;
-	} else {
-		return true;
-	}
-}
-
-bool TestCrossSIMD() {
-	static const float a_values[16] = { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 7.0f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f };
-	static const float b_values[16] = { -12.0f, 3.0f, -2.5f, 5.0f, 31.0f, 0.5f, 4.0f, 6.0f, 7.0f, 13.0f, 12.0f, 51.0f, 81.0f, 32.0f };
-	static const float known_result[16] = { 395.0f, 171.0f, 41.5f, 170.0f, 942.0f, 410.5f, 111.5f, 475.0f, 1358.0f, 607.5f, 163.0f, 728.0f, 297.0f, 49.5f, 25.0f, 160.0f, };
-	float result[16];
-	Mat4F32 a(a_values);
-	Mat4F32 b(b_values);
-
-	Mul4x4By4x4(a, b).Store(result);
-	if (!CompareFloats(result, known_result, 16, __LINE__)) {
-		return false;
-	}
-
-	Mat4x3F32 d = Mat4x3F32(b_values + 2);
-	Mul4x3By4x4(d, a).Store(result);
-
-	static const float known_4x3_result[16] = { 332.5f, 371.0f, 404.5f, 438.0f, 80.5f, 95.0f, 105.5f, 116.0f, 192.0f, 237.0f, 269.0f, 301.0f, 790.0f, 1036.0f, 1185.0f, 1349.0f, };
-	if (!CompareFloats(result, known_4x3_result, 16, __LINE__)) {
-		return false;
-	}
-
-	static const float vec_values[4] = { 3.0f, 5.0f, 7.0f, 10000000.0f };
-	Vec4F32 v = Vec4F32::Load(vec_values);
-
-	v.AsVec3ByMatrix44(b).Store3(result);
-
-	static const float known_vec_result[3] = { 249.0f, 134.5f, 96.5f, };
-	if (!CompareFloats(result, known_vec_result, ARRAY_SIZE(known_vec_result), __LINE__)) {
-		return false;
-	}
-	Vec4F32 scale = Vec4F32::Load(a_values);
-	Vec4F32 translate = Vec4F32::Load(b_values);
-
-	TranslateAndScaleInplace(a, scale, translate);
-	a.Store(result);
-
-	static const float known_scale_result[16] = { -47.0f, 16.0f, -1.0f, 36.0f, -103.0f, 41.0f, 1.5f, 81.0f, -146.0f, 61.0f, 3.5f, 117.0f, 14.0f, 30.0f, 0.0f, 0.0f,};
-	if (!CompareFloats(result, known_scale_result, ARRAY_SIZE(known_scale_result), __LINE__)) {
-		return false;
-	}
-
-	s8 values[4] = {-1, -128, 127, 45};
-	float fvalues[4];
-	Vec4F32::LoadS8Norm(values).Store(fvalues);
-	static const float known_s8norm_result[4] = {(float)values[0]/128.0f, (float)values[1]/128.0f, (float)values[2]/128.0f, (float)values[3]/128.0f,};
-	if (!CompareFloats(fvalues, known_s8norm_result, ARRAY_SIZE(known_s8norm_result), __LINE__)) {
-		return false;
-	}
-
-	// PrintFloats(result, 16);
-
-	return true;
-}
-
 bool TestVolumeFunc() {
 	for (int i = 0; i <= 20; i++) {
 		float mul = Volume10ToMultiplier(i);
@@ -2839,7 +2898,10 @@ bool TestCmdLine() {
 		EXPECT_EQ_INT((int)options.gpuBackend.value_or((GPUBackend)-1), (int)GPUBackend::DIRECT3D11);
 		EXPECT_TRUE(options.pauseMenuExit.value_or(false));
 	}
-	// --timeout is headless-only (only headless/Headless.cpp reads it), so it must be parsed in Headless mode.
+	// The timeouts are headless-only (only headless/Headless.cpp reads them), so they must be
+	// parsed in Headless mode. --timeout is the old name for --timeout-wall and sets the same
+	// field; --timeout-wall must not be swallowed by it, which is the interesting case since one
+	// name is a prefix of the other.
 	{
 		const char *argv[] = {
 			"ppsspp",
@@ -2849,7 +2911,21 @@ bool TestCmdLine() {
 		int argc = ARRAY_SIZE(argv);
 		CommandLineOptions options;
 		options.Parse(argc, argv, CmdLineMode::Headless);
-		EXPECT_EQ_INT(options.timeout.value_or(0), 3);
+		EXPECT_EQ_INT(options.timeoutWall.value_or(0), 3);
+		EXPECT_FALSE(options.timeoutEmulated.has_value());
+	}
+	{
+		const char *argv[] = {
+			"ppsspp",
+			"--timeout-wall=4",
+			"--timeout-emulated=5",
+			"My_Game.iso"
+		};
+		int argc = ARRAY_SIZE(argv);
+		CommandLineOptions options;
+		options.Parse(argc, argv, CmdLineMode::Headless);
+		EXPECT_EQ_INT(options.timeoutWall.value_or(0), 4);
+		EXPECT_EQ_INT(options.timeoutEmulated.value_or(0), 5);
 	}
 	// Test GL version override
 	{
@@ -2886,6 +2962,7 @@ struct TestItem {
 
 bool TestArmEmitter();
 bool TestArm64Emitter();
+bool TestCrossSIMD();
 bool TestX64Emitter();
 bool TestRiscVEmitter();
 bool TestLoongArch64Emitter();
@@ -2896,6 +2973,7 @@ bool TestThreadManager();
 bool TestVFS();
 bool TestZipSlip();
 bool TestLzrc();
+bool TestMpegCsc();
 bool TestDemangle();
 bool TestMCPServer();
 
@@ -2915,13 +2993,28 @@ bool TestFatShortNames() {
 		return shortNames;
 	};
 
-	// Names that already fit 8.3 are only uppercased, and the navigation entries are left alone.
+	// A name that is already valid uppercase 8.3 is kept as-is, and the navigation entries are
+	// left alone. "readme.md" is not: its extension is lowercase, which a PSP can't record, so it
+	// gets a counter - see the case block below.
 	std::vector<std::string> plain = shortNamesFor({".", "..", "TEST.TXT", "readme.md", "WIPEOUT"});
 	EXPECT_EQ_STR(plain[0], std::string("."));
 	EXPECT_EQ_STR(plain[1], std::string(".."));
 	EXPECT_EQ_STR(plain[2], std::string("TEST.TXT"));
-	EXPECT_EQ_STR(plain[3], std::string("README.MD"));
+	EXPECT_EQ_STR(plain[3], std::string("README~1.MD"));
 	EXPECT_EQ_STR(plain[4], std::string("WIPEOUT"));
+
+	// Capitalisation, as recorded off a real PSP by pspautotests io/shortname. FAT keeps a
+	// lowercase flag for the base and another for the extension, but the PSP only honours the
+	// base one - so a lowercase base survives on its own and a lowercase extension never does.
+	std::vector<std::string> cased = shortNamesFor({"shrt", "readme.txt", "UPPER.TXT", "MiXeD.txt"});
+	// All lowercase, no extension: representable, so no counter.
+	EXPECT_EQ_STR(cased[0], std::string("SHRT"));
+	// Lowercase extension: not representable.
+	EXPECT_EQ_STR(cased[1], std::string("README~1.TXT"));
+	// Already uppercase throughout.
+	EXPECT_EQ_STR(cased[2], std::string("UPPER.TXT"));
+	// Mixed case in the base.
+	EXPECT_EQ_STR(cased[3], std::string("MIXED~1.TXT"));
 
 	// Long names get truncated to six characters plus a counter, which keeps counting past ~4.
 	std::vector<std::string> many = shortNamesFor({
@@ -2946,8 +3039,22 @@ bool TestFatShortNames() {
 	std::vector<std::string> odd = shortNamesFor({"my song.mp3", "a+b.mp3", "no_ext", ".hidden"});
 	EXPECT_EQ_STR(odd[0], std::string("MYSONG~1.MP3"));
 	EXPECT_EQ_STR(odd[1], std::string("A_B~1.MP3"));
+	// All lowercase with no extension, so this one keeps its name.
 	EXPECT_EQ_STR(odd[2], std::string("NO_EXT"));
 	EXPECT_EQ_STR(odd[3], std::string("HIDDEN~1"));
+
+	// The rest of what io/shortname records, so the whole recorded set is pinned here and not
+	// only in a test that needs a PSP to re-run.
+	std::vector<std::string> hw = shortNamesFor({
+		"a.b.c.txt", "noextensionhere", "sp ace.txt", "+plus[brack].txt",
+		"toolongextension.mpeg", "LongDirectoryName",
+	});
+	EXPECT_EQ_STR(hw[0], std::string("ABC~1.TXT"));
+	EXPECT_EQ_STR(hw[1], std::string("NOEXTE~1"));
+	EXPECT_EQ_STR(hw[2], std::string("SPACE~1.TXT"));
+	EXPECT_EQ_STR(hw[3], std::string("_PLUS_~1.TXT"));
+	EXPECT_EQ_STR(hw[4], std::string("TOOLON~1.MPE"));
+	EXPECT_EQ_STR(hw[5], std::string("LONGDI~1"));
 
 	// Two long names sharing a six character stem must not collide.
 	std::vector<std::string> collide = shortNamesFor({"longname-one.txt", "longname-two.txt"});
@@ -3070,6 +3177,7 @@ TestItem availableTests[] = {
 	TEST_ITEM(FastVec),
 	TEST_ITEM(SmallDataConvert),
 	TEST_ITEM(InputMapping),
+	TEST_ITEM(ComboSuppression),
 	TEST_ITEM(EscapeMenuString),
 	TEST_ITEM(VFS),
 	TEST_ITEM(Substitutions),
@@ -3087,6 +3195,7 @@ TestItem availableTests[] = {
 	TEST_ITEM(CmdLine),
 	TEST_ITEM(ZipSlip),
 	TEST_ITEM(Lzrc),
+	TEST_ITEM(MpegCsc),
 	TEST_ITEM(Demangle),
 	TEST_ITEM(TextureReplacer),
 	TEST_ITEM(UITabOrder),

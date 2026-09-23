@@ -21,6 +21,7 @@
 #include "Core/HLE/HLE.h"
 #include "Core/HLE/FunctionWrappers.h"
 #include "Core/HLE/sceAudiocodec.h"
+#include "Core/HLE/sceKernelMemory.h"
 #include "Core/HLE/ErrorCodes.h"
 #include "Core/MemMap.h"
 #include "Core/Reporting.h"
@@ -31,6 +32,10 @@
 
 // g_audioDecoderContexts is to store current playing audios.
 std::map<u32, AudioDecoder *> g_audioDecoderContexts;
+// The Atrac3+ frame size each decoder in the map above was created for. mpeg.prx doesn't put the
+// frame size in the context, and at init time the input buffer is still empty, so for that path we
+// only learn it from the first frame - at which point the decoder has to be rebuilt to match.
+static std::map<u32, int> g_at3PlusFrameBytes;
 
 static bool oldStateLoaded = false;
 
@@ -92,11 +97,9 @@ static_assert(offsetof(SceAudiocodecCodec, allocMem) == 0x68);
 
 // AAC (0x1003)
 // ------------------------------------------------
-// Sample rate is at offset 0x28.
-// srcBytesConsumed can be very small the first frames.
-// 0x1000 is always the frame size.
-// The firmware sizes AAC from the bytes at 0x2c and 0x2d rather than from 0x28: input is
-// 0x600 or 0x609, output 0x1000 or 0x2000, depending on those two. Consistent with the above.
+// Sample rate is at offset 0x28. The input frame size is 0x609 when the byte at 0x2c is nonzero
+// and 0x600 when it is zero (avcodec.prx decodeUtility, case 0x1003); the output size comes from
+// the byte at 0x2d and is 0x1000 or 0x2000.
 
 // MP3 (0x1002)
 // ------------------------------------------------
@@ -108,28 +111,41 @@ static_assert(offsetof(SceAudiocodecCodec, allocMem) == 0x68);
 // 0x28 is not this frame's size - libmp3.prx writes 0x5A1 there once, the largest an MP3 frame
 // can ever be. Output is 0x1200 bytes for MPEG1 (1152 samples) and 0x900 otherwise (576).
 
-void CalculateInputBytesAndChannelsAt3Plus(const SceAudiocodecCodec *ctx, int *inputBytes, int *channels) {
+void CalculateInputBytesAndChannelsAt3Plus(const SceAudiocodecCodec *ctx, int *inputBytes, int *channels, int *headerBytes = nullptr) {
 	*inputBytes = 0;
 	*channels = 2;
+	if (headerBytes) {
+		*headerBytes = 0;
+	}
 
-	int size = ctx->fmt.at3.formatByte2 * 8 + 8;
-	// No idea if this is accurate, this is just a guess...
-	if (ctx->fmt.at3.formatByte1 & 8) {
-		*channels = 2;
-	} else {
-		*channels = 1;
-	}
-	switch (size) {
-	case 0x118:
-	case 0x178:
-	case 0x230:
-	case 0x2E8:
-		// These have been seen before, let's return it.
-		*inputBytes = size;
+	u8 formatByte1 = ctx->fmt.at3.formatByte1;
+	u8 formatByte2 = ctx->fmt.at3.formatByte2;
+
+	// Atrac3+ frames inside a PSMF still carry their 8-byte header, starting with the 0x0FD0 sync
+	// word; libatrac3plus.prx strips it before handing the frame over, mpeg.prx leaves it on for
+	// the hardware to parse. So when the sync word is still there, take the size from the frame
+	// and step over the header, exactly as MpegDemux does on the HLE path. Bytes 2 and 3 are the
+	// same pair that ends up in the context, but with two more size bits in the first of them.
+	const u8 *frame = Memory::IsValidRange(ctx->inBuf, 4) ? Memory::GetPointerUnchecked(ctx->inBuf) : nullptr;
+	if (frame && frame[0] == 0x0F && frame[1] == 0xD0) {
+		formatByte1 = frame[2];
+		formatByte2 = frame[3];
+		if (headerBytes) {
+			*headerBytes = 8;
+		}
+		// The full size, unlike the context's, has two more high bits in the first byte. The
+		// 0x10 is the header plus the 8 the context's own formula adds.
+		*channels = (formatByte1 & 8) ? 2 : 1;
+		*inputBytes = (((formatByte1 & 0x03) << 8) | (formatByte2 * 8)) + 0x10 - 8;
 		return;
-	default:
-		break;
 	}
+
+	// bit 3 of the first byte is the channel count. This is a guess, but it fits the data we have.
+	*channels = (formatByte1 & 8) ? 2 : 1;
+	// formatByte2 * 8 + 8 gives the frame size for every bitrate we have data for (0x118, 0x178,
+	// 0x230, 0x2E8), so use it for any other value as well rather than leaving inputBytes at 0,
+	// which the firmware never does and which would fail the decode outright.
+	*inputBytes = formatByte2 * 8 + 8;
 }
 
 // Atrac3 (0x1001). Unlike Atrac3+, the context doesn't carry a frame size - libatrac3plus.prx
@@ -180,6 +196,7 @@ static bool removeDecoder(u32 ctxPtr) {
 	if (it != g_audioDecoderContexts.end()) {
 		delete it->second;
 		g_audioDecoderContexts.erase(it);
+		g_at3PlusFrameBytes.erase(ctxPtr);
 		return true;
 	}
 	return false;
@@ -190,9 +207,13 @@ static void clearDecoders() {
 		delete decoder;
 	}
 	g_audioDecoderContexts.clear();
+	g_at3PlusFrameBytes.clear();
 }
 
 void __AudioCodecInit() {
+	// findDecoder keys on a game-chosen context address, so don't leave decoders from a previous
+	// game around for the next one to find.
+	clearDecoders();
 	oldStateLoaded = false;
 }
 
@@ -208,8 +229,12 @@ static int __AudioCodecInitCommon(u32 ctxPtr, int codec, bool mono) {
 		return hleLogError(Log::ME, SCE_KERNEL_ERROR_OUT_OF_RANGE, "Invalid codec");
 	}
 
+	// Re-initialising a context that still has a decoder is normal, not a report-worthy
+	// surprise: mpeg.prx sizes the allocation through a scratch context of its own and only ever
+	// releases that one, so the context it actually decodes through still holds a decoder when the
+	// next movie starts. Once per video, on every game running the real module.
 	if (removeDecoder(ctxPtr)) {
-		WARN_LOG_REPORT(Log::HLE, "sceAudiocodecInit(%08x, %d): replacing existing context", ctxPtr, codec);
+		INFO_LOG(Log::HLE, "sceAudiocodecInit(%08x, %d): replacing existing context", ctxPtr, codec);
 	}
 
 	// Initialize the codec memory.
@@ -262,6 +287,7 @@ static int __AudioCodecInitCommon(u32 ctxPtr, int codec, bool mono) {
 	AudioDecoder *decoder = CreateAudioDecoder(audioType, 44100, channels, bytesPerFrame, extraData, sizeof(extraData));
 	decoder->SetCtxPtr(ctxPtr);
 	g_audioDecoderContexts[ctxPtr] = decoder;
+	g_at3PlusFrameBytes[ctxPtr] = bytesPerFrame;
 	return hleLogDebug(Log::ME, 0);
 }
 
@@ -291,10 +317,11 @@ static int sceAudiocodecDecode(u32 ctxPtr, int codec) {
 	int bytesPerFrame = 0;
 	int channels = 2;
 	int sampleRate = 0;
+	int headerBytes = 0;
 
 	switch (codec) {
 	case PSP_CODEC_AT3PLUS:
-		CalculateInputBytesAndChannelsAt3Plus(ctx, &bytesPerFrame, &channels);
+		CalculateInputBytesAndChannelsAt3Plus(ctx, &bytesPerFrame, &channels, &headerBytes);
 		break;
 	case PSP_CODEC_MP3:
 		// Not srcBytesRead - that's an output field holding what the *previous* call consumed.
@@ -309,7 +336,11 @@ static int sceAudiocodecDecode(u32 ctxPtr, int codec) {
 		sampleRate = Mp3SampleRateFromContext(ctx);
 		break;
 	case PSP_CODEC_AAC:
-		bytesPerFrame = ctx->srcBytesRead;
+		// avcodec.prx sizes the AAC input frame from the byte at 0x2c: 0x609 when it is nonzero,
+		// 0x600 when it is zero (decodeUtility, case 0x1003). srcBytesRead, which this used to read,
+		// is an output field and is 0 on the first call, so the decoder got nothing to read and
+		// audio never started (seen in Meururu no Atelier Plus running the real mpeg.prx).
+		bytesPerFrame = ctx->fmt.aac.unk2c ? 0x609 : 0x600;
 		sampleRate = ctx->fmt.aac.sampleRate;
 		break;
 	case PSP_CODEC_AT3:
@@ -328,6 +359,19 @@ static int sceAudiocodecDecode(u32 ctxPtr, int codec) {
 		g_audioDecoderContexts[ctxPtr] = decoder;
 	}
 
+	if (decoder && codec == PSP_CODEC_AT3PLUS && bytesPerFrame > 0) {
+		auto it = g_at3PlusFrameBytes.find(ctxPtr);
+		if (it == g_at3PlusFrameBytes.end() || it->second != bytesPerFrame) {
+			// Only reachable when the context didn't carry a frame size at init - mpeg.prx.
+			INFO_LOG(Log::ME, "sceAudiocodecDecode: Atrac3+ frame is %04x bytes, rebuilding decoder", bytesPerFrame);
+			removeDecoder(ctxPtr);
+			decoder = CreateAudioDecoder(audioType, 44100, channels, bytesPerFrame);
+			decoder->SetCtxPtr(ctxPtr);
+			g_audioDecoderContexts[ctxPtr] = decoder;
+			g_at3PlusFrameBytes[ctxPtr] = bytesPerFrame;
+		}
+	}
+
 	if (decoder) {
 		// Use SimpleAudioDec to decode audio
 		// Decode audio
@@ -338,14 +382,31 @@ static int sceAudiocodecDecode(u32 ctxPtr, int codec) {
 
 		int16_t *outBuf = (int16_t *)Memory::GetPointerWriteOrException(ctx->outBuf);
 
-		bool result = decoder->Decode(Memory::GetPointerOrException(ctx->inBuf), bytesPerFrame, &inDataConsumed, 2, outBuf, &outSamples);
+		// For Atrac3+ in a PSMF the length came out of the frame's own header, so it's only as
+		// trustworthy as the stream - check the whole span before handing it to the decoder
+		// rather than just the first byte, which is all GetPointerOrException would look at.
+		// IsValidRange first: the range accessors raise a memory exception rather than returning
+		// null, and a stream that lies about its length shouldn't fault the game.
+		const u32 inAddr = ctx->inBuf + headerBytes;
+		const u8 *inBuf = (bytesPerFrame > 0 && Memory::IsValidRange(inAddr, bytesPerFrame))
+			? Memory::GetPointerUnchecked(inAddr) : nullptr;
+		if (!inBuf) {
+			ctx->err = 0x20b;
+			return hleLogError(Log::ME, 0, "%d bytes at %08x isn't readable", bytesPerFrame, inAddr);
+		}
+
+		bool result = decoder->Decode(inBuf, bytesPerFrame, &inDataConsumed, 2, outBuf, &outSamples);
 		if (!result) {
 			ctx->err = 0x20b;
 			ERROR_LOG(Log::ME, "AudioCodec decode failed. Setting error to %08x", ctx->err);
 		}
 
-		ctx->srcBytesRead = inDataConsumed;
-		ctx->dstSamplesWritten = outSamples;
+		ctx->srcBytesRead = inDataConsumed + headerBytes;
+		// In bytes, not samples. sceAudiocodecGetOutputBytes describes the same quantity in bytes
+		// (0x1200 for MPEG1 MP3), and libmp3.prx takes this as the length of the PCM to hand on -
+		// reporting the sample count instead gave it a quarter of every frame, which played back
+		// fast and metallic. The decoder always writes stereo 16-bit, whatever the source is.
+		ctx->dstBytesWritten = outSamples * 2 * (int)sizeof(int16_t);
 	}
 	return hleLogDebug(Log::ME, 0, "codec %s sampleRate: %d bytesPerFrame: %d channels: %d", GetCodecName(codec), sampleRate, bytesPerFrame, channels);
 }
@@ -362,18 +423,46 @@ static int sceAudiocodecGetInfo(u32 ctxPtr, int codec) {
 	// Write some expected values.
 	switch (codec) {
 	case PSP_CODEC_MP3:
-		// When this is called, the caller has written:
-		// * inptr
-		// * outptr
-		// * fmt.mp3.maxFrameBytes = 0x5A1
-		// Our response is written to a bunch of fields, but I really don't know much
-		// about what the values are - this is handled internally in the ME.
+	{
+		// The caller has written inBuf, outBuf and maxFrameBytes, and left version at the 9999
+		// sceAudiocodecInit puts there to mean "not known yet". Filling that in is the point of
+		// this call - libmp3.prx reads it straight back out, and leaving it at 9999 is what made
+		// Meruru no Atelier Plus go silent: it got this far and then stopped without ever asking
+		// for a decode.
+		//
+		// The hardware reads these off the frame, so read them off the frame. Apart from the
+		// version index, which has its own numbering, they are the raw MPEG header fields.
 		ctx->fmt.mp3.unk3c = 3;
-		ctx->fmt.mp3.bitrateIndex = 9;
-		ctx->fmt.mp3.sampleRateIndex = 0;
 		ctx->fmt.mp3.unk60 = 1;
-		ctx->fmt.mp3.channelConfig = 1;
+
+		// Header version bits are 0 = MPEG2.5, 2 = MPEG2, 3 = MPEG1 (1 is reserved); the field
+		// wants 0 = MPEG2, 1 = MPEG1, 2 = MPEG2.5.
+		static const int versionFromHeader[4] = { 2, -1, 0, 1 };
+		const u8 *header = Memory::IsValidRange(ctx->inBuf, 4) ? Memory::GetPointerUnchecked(ctx->inBuf) : nullptr;
+		const bool haveFrame = header && header[0] == 0xFF && (header[1] & 0xE0) == 0xE0 &&
+			versionFromHeader[(header[1] >> 3) & 3] >= 0;
+		if (haveFrame) {
+			ctx->fmt.mp3.version = versionFromHeader[(header[1] >> 3) & 3];
+			ctx->fmt.mp3.bitrateIndex = (header[2] >> 4) & 0x0F;
+			ctx->fmt.mp3.sampleRateIndex = (header[2] >> 2) & 0x03;
+			ctx->fmt.mp3.channelConfig = (header[3] >> 6) & 0x03;
+			INFO_LOG(Log::ME, "GetInfo MP3: sdk=%08x version=%d bitrateIdx=%d sampleRateIdx=%d channelConfig=%d (hdr %02x %02x %02x %02x)",
+				sceKernelGetCompiledSdkVersion(), (int)ctx->fmt.mp3.version, (int)ctx->fmt.mp3.bitrateIndex, (int)ctx->fmt.mp3.sampleRateIndex,
+				(int)ctx->fmt.mp3.channelConfig, header[0], header[1], header[2], header[3]);
+		} else {
+			// Nothing readable to look at. Claim 128kbps 44.1kHz stereo, as this used to
+			// unconditionally - but do set the version, since 9999 stops the caller dead.
+			// Worth hearing about: everything the caller does with the stream follows from these,
+			// so if a game ever lands here its audio will be wrong in a way that starts right here.
+			WARN_LOG(Log::ME, "sceAudiocodecGetInfo: no MP3 frame at inBuf %08x, guessing 128kbps 44.1kHz stereo",
+				ctx->inBuf);
+			ctx->fmt.mp3.version = 1;
+			ctx->fmt.mp3.bitrateIndex = 9;
+			ctx->fmt.mp3.sampleRateIndex = 0;
+			ctx->fmt.mp3.channelConfig = 1;
+		}
 		break;
+	}
 	}
 
 	return hleLogInfo(Log::ME, 0, "codec=%s", GetCodecName(codec));
@@ -394,9 +483,13 @@ static int sceAudiocodecCheckNeedMem(u32 ctxPtr, int codec) {
 	switch (codec) {
 	case 0x1000:
 		ctx->neededMem = 0x7bc0;
-		if (ctx->fmt.at3.formatByte1 != 0x28 || ctx->fmt.at3.formatByte2 != 0x5c) {
-			ctx->err = 0x20f;
-			return hleLogError(Log::ME, SCE_AVCODEC_ERROR_INVALID_DATA, "Bad format values: %02x %02x", ctx->fmt.at3.formatByte1, ctx->fmt.at3.formatByte2);
+		// avcodec.prx does no format check here at all, it just forwards to the ME.
+		// libatrac3plus writes 28 5c (the worst case it sizes EDRAM against).
+		// mpeg.prx writes the real frame's own header bytes. Let's just log if we find
+		// something unusual here, it might mean something.
+		if (ctx->fmt.at3.formatByte1 != 0x28 && ctx->fmt.at3.formatByte1 != 0x24) {
+			INFO_LOG(Log::ME, "sceAudiocodecCheckNeedMem: unfamiliar Atrac3+ format bytes %02x %02x",
+				ctx->fmt.at3.formatByte1, ctx->fmt.at3.formatByte2);
 		}
 		break;
 	case 0x1001:
@@ -407,6 +500,7 @@ static int sceAudiocodecCheckNeedMem(u32 ctxPtr, int codec) {
 		break;
 	case 0x1003:
 		// Kosmodrones uses sceAudiocodec directly (no intermediate library).
+		ctx->neededMem = 0x18f20;
 		INFO_LOG(Log::ME, "CheckNeedMem for codec %04x: format %02x %02x", codec, ctx->fmt.at3.formatByte1, ctx->fmt.at3.formatByte2);
 		break;
 	}
@@ -414,7 +508,7 @@ static int sceAudiocodecCheckNeedMem(u32 ctxPtr, int codec) {
 	ctx->err = 0;
 	ctx->magic = 0x5100601;
 
-	return hleLogWarning(Log::ME, 0, "%s", GetCodecName(codec));
+	return hleLogInfo(Log::ME, 0, "%s: %x", GetCodecName(codec), ctx->neededMem);
 }
 
 static int sceAudiocodecGetEDRAM(u32 ctxPtr, int codec) {
@@ -433,11 +527,17 @@ static int sceAudiocodecGetEDRAM(u32 ctxPtr, int codec) {
 	return hleLogInfo(Log::ME, 0, "edram address set to %08x", ctx->edramAddr);
 }
 
-static int sceAudiocodecReleaseEDRAM(u32 ctxPtr, int id) {
-	if (removeDecoder(ctxPtr)){
+// One parameter, not two: the real module (audiocodec_260.prx, 080007c0) reads only a0 and sets
+// up a1-a3 itself, so a second argument here just logs whatever was left in the register.
+//
+// Releasing the EDRAM without ever having made a decoder is normal - mpeg.prx calls
+// CheckNeedMem/GetEDRAM to size the allocation and only creates a decoder if the stream turns out
+// to need one, so there is often nothing here to drop.
+static int sceAudiocodecReleaseEDRAM(u32 ctxPtr) {
+	if (removeDecoder(ctxPtr)) {
 		return hleLogInfo(Log::ME, 0);
 	}
-	return hleLogWarning(Log::ME, 0, "failed to remove decoder");
+	return hleLogDebug(Log::ME, 0, "no decoder for this context");
 }
 
 static int sceAudiocodecGetOutputBytes(u32 ctxPtr, int codec, u32 outBytesAddr) {
@@ -517,7 +617,7 @@ const HLEFunction sceAudiocodec[] = {
 	{0X5B37EB1D, &WrapI_UI<sceAudiocodecInit>,           "sceAudiocodecInit",         'i', "xx"},
 	{0X8ACA11D5, &WrapI_UI<sceAudiocodecGetInfo>,        "sceAudiocodecGetInfo",      'i', "xx"},
 	{0X3A20A200, &WrapI_UI<sceAudiocodecGetEDRAM>,       "sceAudiocodecGetEDRAM",     'i', "xx"},
-	{0X29681260, &WrapI_UI<sceAudiocodecReleaseEDRAM>,   "sceAudiocodecReleaseEDRAM", 'i', "xx"},
+	{0X29681260, &WrapI_U<sceAudiocodecReleaseEDRAM>,    "sceAudiocodecReleaseEDRAM", 'i', "x"},
 	{0X9D3F790C, &WrapI_UI<sceAudiocodecCheckNeedMem>,   "sceAudiocodecCheckNeedMem", 'i', "xx"},
 	{0X59176A0F, &WrapI_UIU<sceAudiocodecGetOutputBytes>, "sceAudiocodecGetOutputBytes", 'i', "xxp" },  // params are context, codec, outptr
 	{0X3DD7EE1A, &WrapI_UI<sceAudiocodecInitMono>,       "sceAudiocodecInitMono",     'i', "xx"},  // Used by sceAtrac for MOut* functions.
