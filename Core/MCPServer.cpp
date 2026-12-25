@@ -16,6 +16,7 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -80,6 +81,8 @@ using json::JsonGet;
 static std::thread mcpThread;
 static std::mutex mcpLock;
 static bool mcpRunning = false;
+// Set by the server thread as its last act, see ShutdownMCPServer().
+static std::atomic<bool> mcpThreadDone{true};
 static int mcpPort = 0;
 
 static constexpr int kJsonRpcParseError = -32700;
@@ -932,17 +935,34 @@ static std::string HandleStepInto(const JsonGet &args) {
 	if (!Core_IsStepping())
 		return ToolResultText("Must be paused to step.", true);
 
-	g_breakpoints.SetSkipFirst(currentMIPS->pc);
-	Core_RequestCPUStep(CPUStepType::Into);
+	// The step is only queued here and gets carried out later, which bumps the stepping counter.
+	int counter = 0;
+	bool requested = false;
+	Core_RunOnCPUThread([&] {
+		if (PSP_GetBootState() != BootState::Complete || !Core_IsStepping())
+			return;
+		counter = Core_GetSteppingCounter();
+		g_breakpoints.SetSkipFirst(currentMIPS->pc);
+		requested = Core_RequestCPUStep(CPUStepType::Into);
+	});
+	if (!requested)
+		return ToolResultText("Could not step: no longer paused, or too many steps are already pending.", true);
 
-	int timeout = 100;
-	while (!Core_IsStepping() && timeout > 0) {
+	const double start = time_now_d();
+	while (Core_GetSteppingCounter() == counter) {
+		if (time_now_d() - start > 1.0)
+			return ToolResultText("Timed out waiting for the step to complete.", true);
 		sleep_ms(1, "mcp step");
-		timeout--;
 	}
 
+	uint32_t pc = 0;
+	Core_RunOnCPUThread([&] {
+		if (PSP_GetBootState() == BootState::Complete && currentDebugMIPS)
+			pc = currentDebugMIPS->GetPC();
+	});
+
 	char msg[128];
-	snprintf(msg, sizeof(msg), "Stepped to 0x%08X.", currentDebugMIPS->GetPC());
+	snprintf(msg, sizeof(msg), "Stepped to 0x%08X.", pc);
 	return ToolResultText(msg);
 }
 
@@ -2311,6 +2331,18 @@ static std::string HandleToolsList() {
 	return j.str();
 }
 
+// These wait for the emulator to make progress, so running them on the CPU thread would deadlock.
+// They only use free-threaded functions, or hop over to the CPU thread themselves where needed.
+// pause is here because Core_Break only works while the CPU is running, not between frames, which
+// is where the CPU thread runs what we queue.
+static bool RunsOnServerThread(std::string_view toolName) {
+	static const char *const names[] = {
+		"pause", "step_into", "save_state", "load_state", "load_game", "unload_game",
+		"tap_button", "input_sequence", "take_screenshot",
+	};
+	return IsOneOf(toolName, names);
+}
+
 // Runs a tool and returns its result object. If the call itself is malformed, returns a JSON-RPC
 // error response instead and sets *ok to false. (A tool that fails reports isError in its result.)
 static std::string CallTool(const JsonGet &params, const std::string &idRaw, bool *ok) {
@@ -2331,7 +2363,16 @@ static std::string CallTool(const JsonGet &params, const std::string &idRaw, boo
 	JsonGet argsGet = argsNode ? JsonGet(argsNode->value) : JsonGet(JsonValue(JSON_NULL));
 
 	*ok = true;
-	return it->second(argsGet);
+	if (RunsOnServerThread(toolName) || PSP_GetBootState() != BootState::Complete) {
+		// Without a game there's no state to protect, the handlers just report that.
+		return it->second(argsGet);
+	}
+	// CPU, memory, kernel and GPU state all belong to the CPU thread, see Core_RunOnCPUThread().
+	std::string result;
+	Core_RunOnCPUThread([&] {
+		result = it->second(argsGet);
+	});
+	return result;
 }
 
 static void WriteJsonResponse(const http::ServerRequest &request, int status, const std::string &body) {
@@ -2557,6 +2598,7 @@ static void MCPServerThread(int port) {
 			delete server;
 			std::lock_guard<std::mutex> guard(mcpLock);
 			mcpRunning = false;
+			mcpThreadDone = true;
 			return;
 		}
 	}
@@ -2576,7 +2618,9 @@ static void MCPServerThread(int port) {
 
 	INFO_LOG(Log::HTTP, "MCP server shutting down");
 	server->Stop();
+	// This waits for requests still being handled.
 	delete server;
+	mcpThreadDone = true;
 }
 
 bool StartMCPServer(int port) {
@@ -2594,6 +2638,7 @@ bool StartMCPServer(int port) {
 	}
 
 	mcpRunning = true;
+	mcpThreadDone = false;
 	mcpThread = std::thread(&MCPServerThread, port);
 	return true;
 }
@@ -2604,6 +2649,12 @@ void ShutdownMCPServer() {
 		if (!mcpRunning)
 			return;
 		mcpRunning = false;
+	}
+	// We're called on the CPU thread (or after it's gone), and a request in progress may be waiting
+	// for that in Core_RunOnCPUThread(). So keep serving those, or we'd wait for each other forever.
+	while (!mcpThreadDone) {
+		Core_ProcessCPUQueue();
+		sleep_ms(1, "mcp shutdown");
 	}
 	if (mcpThread.joinable())
 		mcpThread.join();
