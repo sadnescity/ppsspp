@@ -227,6 +227,7 @@ static void BuildGeneralPage(SettingsPage *page) {
 	page->Bool("Allow remote debugger", debuggerAllowed, &SetRemoteDebuggerAllowed).EnabledFunc([] {
 		return !WebServerStopping(WebServerFlags::DEBUGGER);
 	});
+	page->Setting(&g_Config.bRemoteDebuggerAnyOrigin).EnabledFunc(debuggerAllowed);
 	page->Setting(&g_Config.bRemoteDebuggerLocal).EnabledFunc(debuggerAllowed);
 
 #if !PPSSPP_PLATFORM(ANDROID) && !PPSSPP_PLATFORM(IOS)
