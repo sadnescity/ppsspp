@@ -22,6 +22,10 @@
 #include <cstdint>
 #include <set>
 
+// compat.ini's ID for every PS1 game: they're all run by the firmware's same PS1 emulator. In the
+// usual letters-and-digits form, so it parses like any other ID.
+constexpr const char *POPS_COMPAT_ID = "POPS00000";
+
 // Compatibility flags are controlled by assets/compat.ini.
 // Alternatively, if PSP/System/compat.ini exists, it is merged on top, to enable editing
 // the file on Android for tests.
@@ -47,6 +51,13 @@
 // We already have the Action Replay-based cheat system for such use cases.
 
 // TODO: Turn into bitfield for smaller mem footprint.
+// A framebuffer at a fixed address and size, from compat.ini as "address,width,height" (address in hex).
+struct CompatFramebuffer {
+	uint32_t address;
+	int width;
+	int height;
+};
+
 struct CompatFlags {
 	bool VertexDepthRounding;
 	bool PixelDepthRounding;
@@ -60,6 +71,7 @@ struct CompatFlags {
 	bool RequireDefaultCPUClock;
 	bool MGS2AcidHack;
 	bool SonicRivalsHack;
+	bool TiledDepalHack;
 	bool BlockTransferAllowCreateFB;
 	bool IntraVRAMBlockTransferAllowCreateFB;
 	bool YugiohSaveFix;
@@ -67,18 +79,18 @@ struct CompatFlags {
 	bool ForceMax60FPS;
 	bool GoWFramerateHack60;
 	bool FramerateHack30;
-	bool JitInvalidationHack;
+	bool LimitFrameRateTo30;
+	bool LimitFrameRateTo30InAdhoc;
 	bool HideISOFiles;
-	bool MoreAccurateVMMUL;
 	bool ForceSoftwareRenderer;
 	bool DarkStalkersPresentHack;
 	bool ReportSmallMemstick;
 	bool MemstickFixedFree;
 	bool DateLimited;
-	bool ShaderColorBitmask;
 	bool DisableFirstFrameReadback;
 	bool MpegAvcWarmUp;
 	bool BlueToAlpha;
+	bool NoBlueToAlphaWithFetch;
 	bool CenteredLines;
 	bool ZZT3SelectHack;
 	bool AllowLargeFBTextureOffsets;
@@ -98,7 +110,6 @@ struct CompatFlags {
 	bool BlockTransferDepth;
 	bool DaxterRotatedAnalogStick;
 	bool ForceMaxDepthResolution;
-	bool SOCOMClut8Replacement;
 	bool LoadCLUTFromCurrentFrameOnly;
 	bool ForceUMDReadSpeed;
 	bool KernelGetSystemTimeLowEatMoreCycles;
@@ -108,6 +119,7 @@ struct CompatFlags {
 	bool ForceEnableGPUReadback;
 	bool UseFFMPEGFindStreamInfo;
 	bool SoftwareRasterDepth;
+	bool DepthRasterNoCallbackWait;
 	bool DisableHLESceFont;
 	bool ForceHLEPsmf;
 	bool SaveStatesNotRecommended;
@@ -119,14 +131,29 @@ struct CompatFlags {
 	bool FileCreatedTimeHack;
 	bool FastEmulatedGPU;
 	bool CorrectCullAfterClip;
+	bool ScreenLinearColors;
+	bool HideOtherGamesSaveData;
 	float SpriteBorderFix;
 	bool TextureCLUTInShader;
 	bool DisableRangeCulling;
-	bool PaceVideocodecDecode;
+	bool BlockTransferReadbackSmall;
+	bool SelfTextureCopyTracksDraws;
+	bool SelfTextureShareCopy;
+	bool SnapVertexXY;
+	bool TruncateBilinear;
+	bool DepthCLUTIntoHalves;
+	bool AccurateSplines;
+	bool ReadbackShadow;
+	bool ColorPickingDrawSyncReadback;
+	bool SeparateLogicOpDraws;
+	bool SnapHalfPixelSprites;
+	bool MatchingCancelUnknownTargetSucceeds;
+	bool MatchingStartUnknownIdSucceeds;
+	CompatFramebuffer FixedFramebuffer;
+	uint32_t NativeResolutionFramebuffer;
 };
 
 struct VRCompat {
-	bool ForceMono;
 	bool ForceFlatScreen;
 	bool IdentityViewHack;
 	int MirroringVariant;
@@ -149,6 +176,11 @@ public:
 	const VRCompat &vrCompat() const { return vrCompat_; }
 
 	void Load(const std::string &gameID);
+	// compatvr.ini, for the game Load() was given. Load() does it on VR; the 3D camera hacks call this
+	// when they're turned on. Does nothing after the first time.
+	void LoadVR();
+	// No flags at all.
+	void Clear();
 
 	const std::string &GetActiveFlagsString() const {
 		return activeList_;
@@ -157,15 +189,19 @@ public:
 
 
 private:
-	void Clear();
 	void CheckSettings(IniFile &iniFile, const std::string &gameID);
 	void CheckVRSettings(IniFile &iniFile, const std::string &gameID);
 	void CheckSetting(IniFile &iniFile, const std::string &gameID, const char *option, bool *flag);
 	void CheckSetting(IniFile &iniFile, const std::string &gameID, const char *option, float *value);
 	void CheckSetting(IniFile &iniFile, const std::string &gameID, const char *option, int *value);
+	void CheckSetting(IniFile &iniFile, const std::string &gameID, const char *option, CompatFramebuffer *value);
+	// A VRAM address, in hex.
+	void CheckSetting(IniFile &iniFile, const std::string &gameID, const char *option, uint32_t *address);
 
 	CompatFlags flags_{};
 	VRCompat vrCompat_{};
+	std::string gameID_;
+	bool vrLoaded_ = false;
 	std::set<std::string> ignored_;
 	std::string activeList_;
 	std::vector<std::string> filesLoaded_;

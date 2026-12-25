@@ -194,6 +194,12 @@ void VirtualDiscFileSystem::DoState(PointerWrap &p)
 	Do(p, entryCount);
 	Do(p, currentBlockIndex);
 
+	if (fileListSize < 0 || entryCount < 0 || !p.CheckRead(fileListSize)) {
+		ERROR_LOG(Log::FileSystem, "Savestate has an invalid file list size");
+		p.SetError(p.ERROR_FAILURE);
+		return;
+	}
+
 	FileListEntry dummy = {""};
 	fileList.resize(fileListSize, dummy);
 
@@ -202,10 +208,21 @@ void VirtualDiscFileSystem::DoState(PointerWrap &p)
 		Do(p, fileList[i].fileName);
 		Do(p, fileList[i].firstBlock);
 		Do(p, fileList[i].totalSize);
+		// Same check as for the index file, these get opened under basePath. Up to 1.20 the index file could have
+		// them, so a file open on one stays closed, like one that fails to reopen.
+		if (HasParentDirComponent(fileList[i].fileName)) {
+			WARN_LOG(Log::FileSystem, "Savestate has a file name with a parent directory reference");
+			fileList[i].fileName.clear();
+		}
 	}
 
 	if (p.mode == p.MODE_READ)
 	{
+		for (auto &[_, entry] : entries) {
+			if (entry.type != VFILETYPE_ISO) {
+				entry.Close();
+			}
+		}
 		entries.clear();
 
 		for (int i = 0; i < entryCount; i++)
@@ -222,6 +239,13 @@ void VirtualDiscFileSystem::DoState(PointerWrap &p)
 
 			// open file
 			if (of.type != VFILETYPE_ISO) {
+				// A file opened without a file list entry is saved with index -1. The name isn't saved, so
+				// it stays closed, like a file that fails to reopen below.
+				if (of.fileIndex >= fileList.size() || fileList[of.fileIndex].fileName.empty()) {
+					ERROR_LOG(Log::FileSystem, "Savestate has an open file with no usable file list entry (index %d), leaving it closed", (int)of.fileIndex);
+					entries[fd] = of;
+					continue;
+				}
 				if (fileList[of.fileIndex].handler != NULL) {
 					of.handler = fileList[of.fileIndex].handler;
 				}
@@ -420,7 +444,7 @@ int VirtualDiscFileSystem::OpenFile(std::string filename, FileAccess access, con
 	}
 }
 
-size_t VirtualDiscFileSystem::SeekFile(u32 handle, s32 position, FileMove type) {
+size_t VirtualDiscFileSystem::SeekFile(u32 handle, s64 position, FileMove type) {
 	EntryMap::iterator iter = entries.find(handle);
 	if (iter != entries.end()) {
 		auto &entry = iter->second;

@@ -43,8 +43,12 @@ void __AACShutdown() {
 
 void __AACDoState(PointerWrap &p) {
 	auto s = p.Section("sceAAC", 0, 1);
-	if (!s)
+	if (!s) {
+		if (p.mode == PointerWrap::MODE_READ) {
+			__AACShutdown();
+		}
 		return;
+	}
 
 	Do(p, g_aacMap);
 }
@@ -116,7 +120,7 @@ static u32 sceAacInit(u32 id)
 
 static u32 sceAacInitResource(u32 numberIds) {
 	// Do nothing here
-	WARN_LOG_REPORT(Log::ME, "sceAacInitResource(%i)", numberIds);
+	INFO_LOG(Log::ME, "sceAacInitResource(%i)", numberIds);
 	return hleNoLog(0);
 }
 

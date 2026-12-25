@@ -36,13 +36,13 @@ std::string NiceSizeFormat(uint64_t size) {
 std::string NiceTimeFormat(int seconds) {
 	auto di = GetI18NCategory(I18NCat::DIALOG);
 	if (seconds < 120) {
-		return StringFromFormat(di->T_cstr("%d seconds"), seconds);
+		return ApplySafeSubstitutions(di->T("%1 seconds"), seconds);
 	} else if (seconds < 120 * 60) {
 		int minutes = seconds / 60;
-		return StringFromFormat(di->T_cstr("%d minutes"), minutes);
+		return ApplySafeSubstitutions(di->T("%1 minutes"), minutes);
 	} else {
 		int hours = seconds / 3600;
-		return StringFromFormat(di->T_cstr("%d hours"), hours);
+		return ApplySafeSubstitutions(di->T("%1 hours"), hours);
 	}
 }
 
@@ -51,10 +51,16 @@ bool Version::ParseVersionString(std::string str) {
 		return false;
 	if (str[0] == 'v')
 		str = str.substr(1);
-	if (3 != sscanf(str.c_str(), "%i.%i.%i", &major, &minor, &sub)) {
+	// %d, not %i, which would read "08" as octal.
+	int consumed = 0;
+	if (3 != sscanf(str.c_str(), "%d.%d.%d%n", &major, &minor, &sub, &consumed)) {
 		sub = 0;
-		if (2 != sscanf(str.c_str(), "%i.%i", &major, &minor))
+		if (2 != sscanf(str.c_str(), "%d.%d%n", &major, &minor, &consumed))
 			return false;
+	}
+	commits = 0;
+	if (str[consumed] == '-' && sscanf(str.c_str() + consumed, "-%d", &commits) != 1) {
+		commits = 0;
 	}
 	return true;
 }
@@ -169,7 +175,10 @@ StringWriter &StringWriter::F(const char *format, ...) {
 	va_list args;
 	va_start(args, format);
 	int wouldHaveBeenWritten = vsnprintf(p_, remainder, format, args);
-	p_ += std::min((int)remainder, wouldHaveBeenWritten);
 	va_end(args);
+	// -1 on encoding errors, which mustn't move p_ backwards.
+	if (wouldHaveBeenWritten > 0) {
+		p_ += std::min((int)remainder, wouldHaveBeenWritten);
+	}
 	return *this;
 }

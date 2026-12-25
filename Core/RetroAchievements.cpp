@@ -16,6 +16,8 @@
 // Then just place it next to PPSSPP and enable RAIntegration in PPSSPP achivement settings, then restart it.
 
 #include <algorithm>
+#include <atomic>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -76,14 +78,16 @@ static bool HashISOFile(ISOFileSystem *fs, const std::string filename, md5_conte
 	uint32_t sz = (uint32_t)fs->SeekFile(handle, 0, FILEMOVE_END);
 	fs->SeekFile(handle, 0, FILEMOVE_BEGIN);
 	if (!sz) {
+		fs->CloseFile(handle);
 		return false;
 	}
 
 	auto buffer = std::make_unique<uint8_t[]>(sz);
-	if (fs->ReadFile(handle, buffer.get(), sz) != sz) {
+	const bool readOK = fs->ReadFile(handle, buffer.get(), sz) == sz;
+	fs->CloseFile(handle);
+	if (!readOK) {
 		return false;
 	}
-	fs->CloseFile(handle);
 
 	ppsspp_md5_update(md5, buffer.get(), sz);
 	return true;
@@ -122,20 +126,34 @@ static std::string ComputePSPISOHash(std::shared_ptr<BlockDevice> blockDevice) {
 	return FormatRCheevosMD5(digest);
 }
 
-static std::string ComputePSPHomebrewHash(FileLoader *fileLoader) {
+// Hashes the whole file, as rcheevos does for any .pbp (rc_hash_psp in rc_hash_disc.c).
+// If failed, returns an empty string.
+static std::string ComputePBPHash(FileLoader *fileLoader) {
 	md5_context md5;
 	ppsspp_md5_starts(&md5);
 
 	// Cap the data we read to 64MB (MAX_BUFFER_SIZE in rcheevos' hash.c), and hash that.
+	const s64 fileSize = fileLoader->FileSize();
+	if (fileSize <= 0) {
+		return std::string();
+	}
 	std::vector<uint8_t> buffer;
-	size_t fileSize = std::min((s64)(1024 * 1024 * 64), fileLoader->FileSize());
-	buffer.resize(fileSize);
-	fileLoader->ReadAt(0, fileSize, buffer.data(), FileLoader::Flags::NONE);
+	size_t hashSize = (size_t)std::min((s64)(1024 * 1024 * 64), fileSize);
+	buffer.resize(hashSize);
+	if (fileLoader->ReadAt(0, hashSize, buffer.data(), FileLoader::Flags::NONE) != hashSize) {
+		ERROR_LOG(Log::Achievements, "Short read hashing '%s'", fileLoader->GetPath().c_str());
+		return std::string();
+	}
 	ppsspp_md5_update(&md5, buffer.data(), (int)buffer.size());
 
 	uint8_t digest[16];
 	ppsspp_md5_finish(&md5, digest);
 	return FormatRCheevosMD5(digest);
+}
+
+static bool IsPBPFile(FileLoader *fileLoader) {
+	char magic[4]{};
+	return fileLoader->ReadAt(0, sizeof(magic), magic) == sizeof(magic) && !memcmp(magic, "\0PBP", 4);
 }
 
 static inline const char *DeNull(const char *ptr) {
@@ -158,17 +176,53 @@ const std::string g_iconCachePrefix = "badge:";
 
 Path g_gamePath;
 std::string s_game_hash;
+// A second hash to try if the server doesn't know s_game_hash. See SetGame().
+static std::string s_fallbackHash;
+static std::string s_lastRichPresence;
+static double s_lastRichPresenceCheck = 0.0;
+constexpr double RICH_PRESENCE_CHECK_INTERVAL = 1.0;  // seconds
 
 std::set<uint32_t> g_activeChallenges;
 bool g_isIdentifying = false;
 bool g_isLoggingIn = false;
 bool g_hasRichPresence = false;
 int g_loginResult;
+std::string g_loginError;  // The server's message for g_loginResult.
 
 double g_lastLoginAttemptTime;
 
 // rc_client implementation
 static rc_client_t *g_rcClient;
+
+// See GameDataGeneration(). Atomic since the load callbacks can run on an HTTP thread.
+static std::atomic<int> g_gameDataGeneration{0};
+
+static void GameDataChanged() {
+	g_gameDataGeneration++;
+}
+
+int GameDataGeneration() {
+	return g_gameDataGeneration;
+}
+
+// rc_client keeps raw pointers to itself in the callback data of some requests (award achievement,
+// submit leaderboard entry, ping), so it can't be destroyed while those are in flight. Shutdown()
+// retires a busy client instead, and it's destroyed when its last request completes, or after
+// RETIRED_CLIENT_TIMEOUT, from which point its late callbacks are dropped. Keyed by an ID rather
+// than the pointer, so a new client allocated at the same address doesn't get an old client's callbacks.
+struct TrackedClient {
+	rc_client_t *client;
+	int outstandingRequests;
+	double retireTime;  // 0.0 while the client is live.
+};
+static std::map<uint32_t, TrackedClient> g_trackedClients;
+static uint32_t g_nextClientId = 1;
+constexpr double RETIRED_CLIENT_TIMEOUT = 60.0;
+
+#ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
+// The main window, once InitializeRAIntegration has been called, so Initialize can load the DLL again.
+static void *g_raIntegrationWindow;
+#endif
 static const std::string g_RAImageID = "I_RETROACHIEVEMENTS_LOGO";
 constexpr double LOGIN_ATTEMPT_INTERVAL_S = 10.0;
 
@@ -178,6 +232,22 @@ static void TryLoginByToken(bool isInitialAttempt);
 
 rc_client_t *GetClient() {
 	return g_rcClient;
+}
+
+uint32_t GetClientID() {
+	for (const auto &iter : g_trackedClients) {
+		if (iter.second.client == g_rcClient && g_rcClient) {
+			return iter.first;
+		}
+	}
+	return 0;
+}
+
+void AbortAsync(uint32_t clientID, rc_client_async_handle_t *handle) {
+	auto iter = g_trackedClients.find(clientID);
+	if (iter != g_trackedClients.end()) {
+		rc_client_abort_async(iter->second.client, handle);
+	}
 }
 
 bool IsLoggedIn() {
@@ -208,7 +278,7 @@ bool UnofficialEnabled() {
 	if (!g_rcClient) {
 		return false;
 	}
-	return rc_client_get_unofficial_enabled(g_rcClient);
+	return rc_client_get_unpromoted_enabled(g_rcClient);
 }
 
 bool HardcoreModeActive() {
@@ -223,7 +293,12 @@ size_t GetRichPresenceMessage(char *buffer, size_t bufSize) {
 	if (!IsLoggedIn() || !rc_client_has_rich_presence(g_rcClient)) {
 		return (size_t)-1;
 	}
-	return rc_client_get_rich_presence_message(g_rcClient, buffer, bufSize);
+	size_t length = rc_client_get_rich_presence_message(g_rcClient, buffer, bufSize);
+	if (length >= bufSize) {
+		// On truncation, rcheevos returns the length it needed rather than what it wrote.
+		length = strnlen(buffer, bufSize);
+	}
+	return length;
 }
 
 bool WarnUserIfHardcoreModeActive(bool isSaveStateAction, std::string_view message) {
@@ -290,6 +365,47 @@ static uint32_t read_memory_callback(uint32_t address, uint8_t *buffer, uint32_t
 	return num_bytes;
 }
 
+static void destroy_client(rc_client_t *client) {
+#ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
+	rc_client_unload_raintegration(client);
+#endif
+	rc_client_destroy(client);
+}
+
+static void complete_server_call(uint32_t clientId, http::Request &download, rc_client_server_callback_t callback, void *callback_data) {
+	if (g_trackedClients.find(clientId) == g_trackedClients.end()) {
+		// The client timed out after being retired and is gone. callback_data belongs to it, and leaks.
+		WARN_LOG(Log::Achievements, "Dropping a server response for a destroyed client");
+		return;
+	}
+
+	std::string buffer;
+	download.buffer().TakeAll(&buffer);
+	rc_api_server_response_t response{};
+	int resultCode = download.ResultCode();
+	if (resultCode <= 0) {
+		// No HTTP status: the request failed in transport (naett's codes are negative, and
+		// naettConnectionError is -1, which rcheevos reads as a non-retryable client error).
+		// Report it as retryable so that unlocks and leaderboard submissions aren't dropped.
+		buffer = StringFromFormat("Network error (%d)", resultCode);
+		response.http_status_code = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+	} else {
+		response.http_status_code = resultCode;
+	}
+	response.body = buffer.c_str();
+	response.body_length = buffer.size();
+	callback(&response, callback_data);
+
+	// Look it up again, the callback may have issued new requests.
+	auto iter = g_trackedClients.find(clientId);
+	iter->second.outstandingRequests--;
+	if (iter->second.retireTime != 0.0 && iter->second.outstandingRequests == 0) {
+		INFO_LOG(Log::Achievements, "Destroying retired client, its requests are done");
+		destroy_client(iter->second.client);
+		g_trackedClients.erase(iter);
+	}
+}
+
 // This is the HTTP request dispatcher that is provided to the rc_client. Whenever the client
 // needs to talk to the server, it will call this function.
 static void server_call_callback(const rc_api_request_t *request,
@@ -298,28 +414,27 @@ static void server_call_callback(const rc_api_request_t *request,
 	// If post data is provided, we need to make a POST request, otherwise, a GET request will suffice.
 	auto ac = GetI18NCategory(I18NCat::ACHIEVEMENTS);
 	std::string url = http::RemoveHttpsIfNeeded(request->url);
+
+	uint32_t clientId = 0;
+	for (auto &iter : g_trackedClients) {
+		if (iter.second.client == client) {
+			clientId = iter.first;
+			iter.second.outstandingRequests++;
+			break;
+		}
+	}
+	_dbg_assert_(clientId != 0);
+
 	if (request->post_data) {
 		std::shared_ptr<http::Request> download = g_DownloadManager.AsyncPostWithCallback(url, std::string(request->post_data), "application/x-www-form-urlencoded", http::RequestFlags::ProgressBar | http::RequestFlags::ProgressBarDelayed,
-			[callback, callback_data](http::Request &download) {
-			std::string buffer;
-			download.buffer().TakeAll(&buffer);
-			rc_api_server_response_t response{};
-			response.body = buffer.c_str();
-			response.body_length = buffer.size();
-			response.http_status_code = download.ResultCode();
-			callback(&response, callback_data);
+			[clientId, callback, callback_data](http::Request &download) {
+			complete_server_call(clientId, download, callback, callback_data);
 		}, ac->T("Contacting RetroAchievements server..."));
 	} else {
 		std::shared_ptr<http::Request> download = g_DownloadManager.StartDownload(url, Path(), http::RequestFlags::ProgressBar | http::RequestFlags::ProgressBarDelayed, nullptr,
 			ac->T("Contacting RetroAchievements server..."),
-			[callback, callback_data](http::Request &download) {
-			std::string buffer;
-			download.buffer().TakeAll(&buffer);
-			rc_api_server_response_t response{};
-			response.body = buffer.c_str();
-			response.body_length = buffer.size();
-			response.http_status_code = download.ResultCode();
-			callback(&response, callback_data);
+			[clientId, callback, callback_data](http::Request &download) {
+			complete_server_call(clientId, download, callback, callback_data);
 		});
 	}
 }
@@ -351,11 +466,11 @@ static void event_handler_callback(const rc_client_event_t *event, rc_client_t *
 		const rc_client_game_t *gameInfo = rc_client_get_game_info(g_rcClient);
 
 		std::string setTitle = gameInfo->title;
-		std::string badgeUrl = gameInfo->badge_url;
+		std::string badgeUrl = http::RemoveHttpsIfNeeded(gameInfo->badge_url);
 		if (event->type == RC_CLIENT_EVENT_SUBSET_COMPLETED) {
 			const rc_client_subset_t *subset = event->subset;
 			setTitle = subset->title;
-			badgeUrl = subset->badge_url;
+			badgeUrl = http::RemoveHttpsIfNeeded(subset->badge_url);
 		}
 
 		DownloadImageIfMissing(badgeUrl);
@@ -364,7 +479,11 @@ static void event_handler_callback(const rc_client_event_t *event, rc_client_t *
 		std::string title = ApplySafeSubstitutions(ac->T(completedMessage), setTitle);
 
 		rc_client_user_game_summary_t summary;
-		rc_client_get_user_game_summary(g_rcClient, &summary);
+		if (event->type == RC_CLIENT_EVENT_SUBSET_COMPLETED) {
+			rc_client_get_user_subset_summary(g_rcClient, event->subset->id, &summary);
+		} else {
+			rc_client_get_user_game_summary(g_rcClient, &summary);
+		}
 
 		std::string message = ApplySafeSubstitutions(ac->T("%1 achievements, %2 points"), summary.num_unlocked_achievements, summary.points_unlocked);
 
@@ -385,11 +504,11 @@ static void event_handler_callback(const rc_client_event_t *event, rc_client_t *
 		const char *title = "";
 		const char *description = "";
 		// Hack around some problematic events in Burnout Legends. Hopefully this can be fixed in the backend.
-		if (strlen(event->leaderboard->title) > 0) {
+		if (event->leaderboard->title && event->leaderboard->title[0]) {
 			title = event->leaderboard->title;
-			description = event->leaderboard->description;
+			description = DeNull(event->leaderboard->description);
 		} else {
-			title = event->leaderboard->description;
+			title = DeNull(event->leaderboard->description);
 		}
 		INFO_LOG(Log::Achievements, "Attempt %s: %s", started ? "started" : "failed", title);
 		g_OSD.ShowLeaderboardStartEnd(ApplySafeSubstitutions(ac->T(started ? "%1: Attempt started" : "%1: Attempt failed"), title), description, started);
@@ -403,8 +522,11 @@ static void event_handler_callback(const rc_client_event_t *event, rc_client_t *
 	}
 	case RC_CLIENT_EVENT_LEADERBOARD_SCOREBOARD:
 	{
-		const char *title = event->leaderboard->title;
-		// Hack around some problematic events in Burnout Legends. Hopefully this can be fixed in the backend.
+		// Hack around some problematic events in Burnout Legends (see LEADERBOARD_STARTED above).
+		const char *title = DeNull(event->leaderboard->title);
+		if (!title[0]) {
+			title = DeNull(event->leaderboard->description);
+		}
 		std::string msg;
 		const rc_client_leaderboard_scoreboard_t *scoreboard = event->leaderboard_scoreboard;
 		if (event->leaderboard_scoreboard) {
@@ -489,7 +611,16 @@ static void event_handler_callback(const rc_client_event_t *event, rc_client_t *
 	}
 }
 
+// A client that Shutdown() retired can still finish a login or a game load. Its results must not
+// touch the state of the current client.
+static bool IsRetiredClient(const rc_client_t *client) {
+	return client && client != g_rcClient;
+}
+
 static void login_token_callback(int result, const char *error_message, rc_client_t *client, void *userdata) {
+	if (IsRetiredClient(client)) {
+		return;
+	}
 	bool isInitialAttempt = userdata != nullptr;
 	switch (result) {
 	case RC_OK:
@@ -519,26 +650,30 @@ static void login_token_callback(int result, const char *error_message, rc_clien
 	case RC_INVALID_JSON:
 	default:
 	{
-		ERROR_LOG(Log::Achievements, "Callback: Failure logging in via token: %d, %s", result, error_message);
-		if (isInitialAttempt) {
+		ERROR_LOG(Log::Achievements, "Callback: Failure logging in via token: %d, %s", result, error_message ? error_message : "");
+		// The server rejecting the token isn't retried, so say so even if this was a background retry.
+		const bool rejected = result == RC_INVALID_CREDENTIALS || result == RC_EXPIRED_TOKEN || result == RC_ACCESS_DENIED;
+		if (isInitialAttempt || rejected) {
 			auto ac = GetI18NCategory(I18NCat::ACHIEVEMENTS);
 			char message[512];
-			snprintf(message, sizeof(message), "%d: %s", result, error_message);
+			snprintf(message, sizeof(message), "%d: %s", result, error_message ? error_message : "");
 			g_OSD.Show(OSDType::MESSAGE_WARNING, ac->T("Failed logging in to RetroAchievements"), message, g_RAImageID);
 		}
 
 		// Take some action.
 		switch (result) {
 		case RC_INVALID_CREDENTIALS:
-			g_loginResult = RC_OK;  // why?
-			break;
 		case RC_EXPIRED_TOKEN:
-			WARN_LOG(Log::Achievements, "Clearing token since it was expired");
+			// The token is no good, the user has to log in with their password again. Clearing it
+			// stops Idle() retrying it, and with no login problem recorded, the settings show the login form.
+			WARN_LOG(Log::Achievements, "Clearing token since the server rejected it");
 			NativeClearSecret(RA_TOKEN_SECRET_NAME);
-			g_loginResult = RC_OK;  // why?
+			g_loginResult = RC_OK;
 			break;
 		default:
+			// Includes RC_ACCESS_DENIED, which Idle() doesn't retry. The settings show the message, and Log out.
 			g_loginResult = result;
+			g_loginError = error_message ? error_message : "";
 			break;
 		}
 		OnAchievementsLoginStateChange();
@@ -547,6 +682,7 @@ static void login_token_callback(int result, const char *error_message, rc_clien
 	}
 	}
 	g_loginResult = result;
+	g_loginError = error_message ? error_message : "";
 	g_isLoggingIn = false;
 }
 
@@ -628,7 +764,7 @@ static void load_integration_callback(int result, const char *error_message, rc_
 		g_OSD.Show(OSDType::MESSAGE_WARNING, ApplySafeSubstitutions("Wrong version of %1?", RAINTEGRATION_FILENAME));
 		break;
 	default:
-		g_OSD.Show(OSDType::MESSAGE_ERROR, StringFromFormat("RAIntegration init failed: %s", error_message));
+		g_OSD.Show(OSDType::MESSAGE_ERROR, StringFromFormat("RAIntegration init failed: %s", DeNull(error_message)));
 		// Bailing.
 		return;
 	}
@@ -643,13 +779,7 @@ static void load_integration_callback(int result, const char *error_message, rc_
 void Initialize() {
 	if (!g_Config.bAchievementsEnable) {
 		INFO_LOG(Log::Achievements, "Achievements are disabled, not initializing.");
-		if (g_rcClient) {
-#ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
-			rc_client_unload_raintegration(g_rcClient);
-#endif
-			rc_client_destroy(g_rcClient);
-			g_rcClient = nullptr;
-		}
+		Shutdown();
 		return;
 	}
 	if (g_rcClient) {
@@ -662,6 +792,7 @@ void Initialize() {
 		// Shouldn't happen really.
 		return;
 	}
+	g_trackedClients[g_nextClientId++] = TrackedClient{ g_rcClient, 0, 0.0 };
 
 	// Provide a logging function to simplify debugging
 	rc_client_enable_logging(g_rcClient, RC_CLIENT_LOG_LEVEL_VERBOSE, log_message_callback);
@@ -678,11 +809,17 @@ void Initialize() {
 	// Set initial settings properly. Hardcore mode is checked by RAIntegration.
 	rc_client_set_hardcore_enabled(g_rcClient, g_Config.bAchievementsHardcoreMode ? 1 : 0);
 	rc_client_set_encore_mode_enabled(g_rcClient, g_Config.bAchievementsEncoreMode ? 1 : 0);
-	rc_client_set_unofficial_enabled(g_rcClient, g_Config.bAchievementsUnofficial ? 1 : 0);
+	rc_client_set_unpromoted_enabled(g_rcClient, g_Config.bAchievementsUnofficial ? 1 : 0);
 
 #ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
 	if (!g_Config.bAchievementsEnableRAIntegration) {
 		TryLoginByToken(true);
+	} else if (g_raIntegrationWindow) {
+		// Re-enabled after startup. WinMain only calls InitializeRAIntegration once, and Shutdown
+		// unloaded the DLL, so load it again (it logs in when loaded). It builds menus, so do it on the window's thread.
+		System_RunCallbackInWndProc([](void *hWnd, void *) {
+			InitializeRAIntegration(hWnd);
+		}, nullptr);
 	}
 #else
 	TryLoginByToken(true);
@@ -691,6 +828,7 @@ void Initialize() {
 
 void InitializeRAIntegration(void *windowHandle) {
 #ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
+	g_raIntegrationWindow = windowHandle;
 	if (g_rcClient && g_Config.bAchievementsEnableRAIntegration) {
 		wchar_t szFilePath[MAX_PATH];
 		GetModuleFileNameW(NULL, szFilePath, MAX_PATH);
@@ -731,8 +869,11 @@ bool HasToken() {
 }
 
 bool LoginProblems(std::string *errorString) {
-	// TODO: Set error string.
-	return g_loginResult != RC_OK;
+	if (g_loginResult == RC_OK) {
+		return false;
+	}
+	*errorString = g_loginError;
+	return true;
 }
 
 static void TryLoginByToken(bool isInitialAttempt) {
@@ -748,6 +889,10 @@ static void TryLoginByToken(bool isInitialAttempt) {
 }
 
 static void login_password_callback(int result, const char *error_message, rc_client_t *client, void *userdata) {
+	if (IsRetiredClient(client)) {
+		g_OSD.RemoveProgressBar("cheevos_async_login", false, 0.1f);
+		return;
+	}
 	auto di = GetI18NCategory(I18NCat::DIALOG);
 	switch (result) {
 	case RC_OK:
@@ -775,7 +920,7 @@ static void login_password_callback(int result, const char *error_message, rc_cl
 	case RC_EXPIRED_TOKEN:
 	default:
 	{
-		ERROR_LOG(Log::Achievements, "Failure logging in via password: %d, %s", result, error_message);
+		ERROR_LOG(Log::Achievements, "Failure logging in via password: %d, %s", result, DeNull(error_message));
 		g_OSD.Show(OSDType::MESSAGE_WARNING, di->T("Failed to log in, check your username and password."), "", g_RAImageID);
 		OnAchievementsLoginStateChange();
 		break;
@@ -789,7 +934,8 @@ static void login_password_callback(int result, const char *error_message, rc_cl
 
 bool LoginAsync(const char *username, const char *password) {
 	auto di = GetI18NCategory(I18NCat::DIALOG);
-	if (IsLoggedIn() || std::strlen(username) == 0 || std::strlen(password) == 0)
+	// While a token login is pending, rc_client refuses another login, and the callback for that would clear g_isLoggingIn early.
+	if (IsLoggedIn() || g_isLoggingIn || std::strlen(username) == 0 || std::strlen(password) == 0)
 		return false;
 
 	g_OSD.SetProgressBar("cheevos_async_login", di->T("Logging in..."), 0, 0, 0, 0.0f);
@@ -801,6 +947,11 @@ bool LoginAsync(const char *username, const char *password) {
 
 void Logout() {
 	rc_client_logout(g_rcClient);
+	// Logging out unloads the game.
+	GameDataChanged();
+	// An aborted login or game load doesn't always call back, so clear the flags here.
+	g_isLoggingIn = false;
+	g_isIdentifying = false;
 	// remove secret from config
 	NativeClearSecret(RA_TOKEN_SECRET_NAME);
 	g_Config.Save("Achievements logout");
@@ -822,37 +973,79 @@ void UpdateSettings() {
 	}
 }
 
-bool Shutdown() {
+bool Shutdown(bool waitForRequests) {
 	g_activeChallenges.clear();
+	s_lastRichPresence.clear();
+	s_lastRichPresenceCheck = 0.0;
 	if (g_rcClient) {
-#ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
-		rc_client_unload_raintegration(g_rcClient);
-#endif
-		rc_client_destroy(g_rcClient);
+		for (auto iter = g_trackedClients.begin(); iter != g_trackedClients.end(); ++iter) {
+			if (iter->second.client != g_rcClient) {
+				continue;
+			}
+			if (waitForRequests && iter->second.outstandingRequests > 0) {
+				INFO_LOG(Log::Achievements, "Retiring client with %d requests in flight", iter->second.outstandingRequests);
+				// Events from here on would reach code that expects g_rcClient.
+				rc_client_set_event_handler(g_rcClient, [](const rc_client_event_t *, rc_client_t *) {});
+				iter->second.retireTime = time_now_d();
+			} else {
+				destroy_client(g_rcClient);
+				g_trackedClients.erase(iter);
+			}
+			break;
+		}
 		g_rcClient = nullptr;
+		GameDataChanged();
 		INFO_LOG(Log::Achievements, "Achievements shut down.");
 	}
+	if (!waitForRequests) {
+		// Any requests still pending are about to be cancelled, so their callbacks won't run.
+		for (auto &iter : g_trackedClients) {
+			destroy_client(iter.second.client);
+		}
+		g_trackedClients.clear();
+	}
+	// A destroyed client doesn't call back for pending logins or game loads.
+	g_isLoggingIn = false;
+	g_isIdentifying = false;
 	return true;
-}
-
-void ResetRuntime() {
-	if (!g_rcClient)
-		return;
-	INFO_LOG(Log::Achievements, "Resetting rcheevos state...");
-	rc_client_reset(g_rcClient);
-	g_activeChallenges.clear();
 }
 
 void FrameUpdate() {
 	if (!g_rcClient)
 		return;
 	rc_client_do_frame(g_rcClient);
+
+	// Evaluating the Rich Presence script reads emulated memory, and many scripts change every frame
+	// (timers, counters), so only check it now and then.
+	double now = time_now_d();
+	if (s_lastRichPresenceCheck != 0.0 && now < s_lastRichPresenceCheck + RICH_PRESENCE_CHECK_INTERVAL) {
+		return;
+	}
+	s_lastRichPresenceCheck = now;
+	char buf[512];
+	size_t sz = GetRichPresenceMessage(buf, sizeof(buf));
+	std::string currentRP = (sz != (size_t)-1) ? std::string(buf, sz) : std::string();
+	if (currentRP != s_lastRichPresence) {
+		s_lastRichPresence = currentRP;
+		if (!currentRP.empty()) {
+			NOTICE_LOG(Log::Achievements, "Rich Presence: %s", currentRP.c_str());
+		}
+	}
 }
 
 void Idle() {
 	rc_client_idle(g_rcClient);
 
 	double now = time_now_d();
+	for (auto iter = g_trackedClients.begin(); iter != g_trackedClients.end(); ) {
+		if (iter->second.retireTime != 0.0 && now > iter->second.retireTime + RETIRED_CLIENT_TIMEOUT) {
+			WARN_LOG(Log::Achievements, "Destroying retired client with %d requests still in flight", iter->second.outstandingRequests);
+			destroy_client(iter->second.client);
+			iter = g_trackedClients.erase(iter);
+		} else {
+			++iter;
+		}
+	}
 
 	// If failed to log in, occasionally try again while the user is at the menu.
 	// Do not try if if in-game, that could get confusing.
@@ -861,7 +1054,7 @@ void Idle() {
 		if (g_rcClient && IsLoggedIn()) {
 			return;  // All good.
 		}
-		if (g_Config.sAchievementsUserName.empty() || g_isLoggingIn || !HasToken()) {
+		if (g_Config.sAchievementsUserName.empty() || g_isLoggingIn || !HasToken() || g_loginResult == RC_ACCESS_DENIED) {
 			// Didn't try to login yet or is in the process of logging in. Also OK.
 			return;
 		}
@@ -877,7 +1070,10 @@ void Idle() {
 void DoState(PointerWrap &p) {
 	auto sw = p.Section("Achievements", 0, 1);
 	if (!sw) {
-		// Save state is missing the section.
+		// Save state is missing the section, or this is a save that failed earlier.
+		if (p.mode != PointerWrap::MODE_READ) {
+			return;
+		}
 		// Reset the runtime.
 		if (HasAchievementsOrLeaderboards()) {
 			auto ac = GetI18NCategory(I18NCat::ACHIEVEMENTS);
@@ -891,7 +1087,7 @@ void DoState(PointerWrap &p) {
 
 	if (!IsActive()) {
 		Do(p, data_size);
-		if (p.mode == PointerWrap::MODE_READ) {
+		if (p.mode == PointerWrap::MODE_READ && data_size != 0) {
 			WARN_LOG(Log::Achievements, "Save state contained achievement data, but achievements are not active. Ignore.");
 		}
 		p.SkipBytes(data_size);
@@ -902,6 +1098,9 @@ void DoState(PointerWrap &p) {
 		data_size = (uint32_t)(g_rcClient ? rc_client_progress_size(g_rcClient) : 0);
 	}
 	Do(p, data_size);
+	if (p.mode == PointerWrap::MODE_READ && !p.CheckRead(data_size)) {
+		return;
+	}
 
 	if (data_size > 0) {
 		uint8_t *buffer = new uint8_t[data_size];
@@ -911,7 +1110,7 @@ void DoState(PointerWrap &p) {
 		case PointerWrap::MODE_WRITE:
 		case PointerWrap::MODE_VERIFY:
 		{
-			int retval = rc_client_serialize_progress(g_rcClient, buffer);
+			int retval = rc_client_serialize_progress_sized(g_rcClient, buffer, data_size);
 			if (retval != RC_OK) {
 				ERROR_LOG(Log::Achievements, "Error %d serializing achievement data. Ignoring.", retval);
 			}
@@ -926,7 +1125,7 @@ void DoState(PointerWrap &p) {
 		switch (p.mode) {
 		case PointerWrap::MODE_READ:
 		{
-			int retval = rc_client_deserialize_progress(g_rcClient, buffer);
+			int retval = rc_client_deserialize_progress_sized(g_rcClient, buffer, data_size);
 			if (retval != RC_OK) {
 				// TODO: What should we really do here?
 				ERROR_LOG(Log::Achievements, "Error %d deserializing achievement data. Ignoring.", retval);
@@ -953,16 +1152,21 @@ bool HasAchievementsOrLeaderboards() {
 	return IsActive();
 }
 
-void DownloadImageIfMissing(std::string_view url) {
+void DownloadImageIfMissing(std::string_view url, double maxAge) {
 	// On Linux for example, we currently have no way of doing a HTTPS request.
 	if (g_iconCache.MarkPending(url)) {
 		INFO_LOG(Log::Achievements, "Downloading image: %.*s", STR_VIEW(url));
-		g_DownloadManager.StartDownload(url, Path(), http::RequestFlags::Default, nullptr, "", [](http::Request &download) {
-			if (download.ResultCode() != 200)
-				return;
+		g_DownloadManager.StartDownload(url, Path(), http::RequestFlags::Default, nullptr, "", [maxAge](http::Request &download) {
 			std::string data;
-			download.buffer().TakeAll(&data);
-			g_iconCache.InsertIcon(download.url(), IconFormat::PNG, std::move(data));
+			if (download.ResultCode() == 200) {
+				download.buffer().TakeAll(&data);
+			}
+			if (data.empty()) {
+				WARN_LOG(Log::Achievements, "Failed to download image (%d): %s", download.ResultCode(), download.url().c_str());
+				g_iconCache.MarkFailed(download.url());
+				return;
+			}
+			g_iconCache.InsertIcon(download.url(), IconFormat::PNG, std::move(data), maxAge);
 		});
 	}
 }
@@ -983,12 +1187,12 @@ std::string GetGameAchievementSummary(uint32_t subsetId) {
 	}
 
 	std::string summaryString;
-	if (summary.num_core_achievements + summary.num_unofficial_achievements == 0) {
+	if (summary.num_promoted_achievements + summary.num_unpromoted_achievements == 0) {
 		summaryString = ac->T("This game has no achievements");
 	} else {
 		summaryString = ApplySafeSubstitutions(ac->T("Earned", "You have unlocked %1 of %2 achievements, earning %3 of %4 points"),
-			summary.num_unlocked_achievements, summary.num_core_achievements + summary.num_unofficial_achievements,
-			summary.points_unlocked, summary.points_core);
+			summary.num_unlocked_achievements, summary.num_promoted_achievements + summary.num_unpromoted_achievements,
+			summary.points_unlocked, summary.points_available);
 		if (HardcoreModeActive()) {
 			summaryString.append("\n");
 			summaryString.append(ac->T("Hardcore Mode"));
@@ -1014,7 +1218,23 @@ void ShowNotLoggedInMessage() {
 void identify_and_load_callback(int result, const char *error_message, rc_client_t *client, void *userdata) {
 	auto ac = GetI18NCategory(I18NCat::ACHIEVEMENTS);
 
-	NOTICE_LOG(Log::Achievements, "Load callback: %d (%s)", result, error_message);
+	NOTICE_LOG(Log::Achievements, "Load callback: %d (%s)", result, DeNull(error_message));
+	if (IsRetiredClient(client)) {
+		return;
+	}
+
+	if (result == RC_NO_GAME_LOADED && !s_fallbackHash.empty()) {
+		INFO_LOG(Log::Achievements, "Hash %s not recognized, trying %s", s_game_hash.c_str(), s_fallbackHash.c_str());
+		s_game_hash = std::move(s_fallbackHash);
+		s_fallbackHash.clear();
+		// rc_client loaded a placeholder for the unknown game, which has to go before the next load.
+		rc_client_unload_game(g_rcClient);
+		GameDataChanged();
+		rc_client_begin_load_game(g_rcClient, s_game_hash.c_str(), &identify_and_load_callback, nullptr);
+		return;
+	}
+	// So lists opened while the game was loading pick up its data.
+	GameDataChanged();
 
 	switch (result) {
 	case RC_OK:
@@ -1059,7 +1279,7 @@ void identify_and_load_callback(int result, const char *error_message, rc_client
 		break;
 	default:
 		// Other various errors.
-		ERROR_LOG(Log::Achievements, "Failed to identify/load game: %d (%s)", result, error_message);
+		ERROR_LOG(Log::Achievements, "Failed to identify/load game: %d (%s)", result, DeNull(error_message));
 		g_OSD.Show(OSDType::MESSAGE_ERROR, ac->T("Failed to identify game. Achievements will not unlock."), "", g_RAImageID,  6.0f);
 		break;
 	}
@@ -1075,6 +1295,7 @@ void SetGame(const Path &path, IdentifiedFileType fileType, FileLoader *fileLoad
 		// These file types are OK.
 		break;
 	case IdentifiedFileType::PSP_PBP_DIRECTORY:
+	case IdentifiedFileType::PSP_PBP:
 		// This should be a homebrew, which we now support as well.
 		// We select the homebrew hashing method.
 		homebrew = true;
@@ -1093,7 +1314,7 @@ void SetGame(const Path &path, IdentifiedFileType fileType, FileLoader *fileLoad
 	}
 
 	if (!g_rcClient || !IsLoggedIn()) {
-		if (g_Config.bAchievementsEnable && HasToken()) {
+		if (g_Config.bAchievementsEnable && !g_Config.sAchievementsUserName.empty() && HasToken()) {
 			ShowNotLoggedInMessage();
 		}
 		// Nothing to do.
@@ -1108,10 +1329,12 @@ void SetGame(const Path &path, IdentifiedFileType fileType, FileLoader *fileLoad
 	// The caller should hold off on executing game code until this turns false, checking with IsBlockingExecution()
 	g_gamePath = path;
 	g_isIdentifying = true;
+	s_fallbackHash.clear();
+	g_stats = {};
 
 	if (homebrew) {
 		// Homebrew hashing method - just hash the eboot.
-		s_game_hash = ComputePSPHomebrewHash(fileLoader);
+		s_game_hash = ComputePBPHash(fileLoader);
 	} else {
 		// ISO hashing method.
 		//
@@ -1130,12 +1353,22 @@ void SetGame(const Path &path, IdentifiedFileType fileType, FileLoader *fileLoad
 		if (!s_game_hash.empty()) {
 			INFO_LOG(Log::Achievements, "Hash: %s", s_game_hash.c_str());
 		}
+
+		if (fileType == IdentifiedFileType::PSP_ISO_NP && IsPBPFile(fileLoader)) {
+			// A PSN EBOOT.PBP. rcheevos (and so RAHasher and RetroArch) hashes any .pbp as a whole file,
+			// while we've always hashed the disc image inside it. Try ours first, so games the server
+			// knows by it load as before, then the whole-file hash.
+			s_fallbackHash = ComputePBPHash(fileLoader);
+			if (s_game_hash.empty()) {
+				std::swap(s_game_hash, s_fallbackHash);
+			}
+		}
 	}
 
 	// Apply pre-load settings.
 	rc_client_set_hardcore_enabled(g_rcClient, g_Config.bAchievementsHardcoreMode ? 1 : 0);
 	rc_client_set_encore_mode_enabled(g_rcClient, g_Config.bAchievementsEncoreMode ? 1 : 0);
-	rc_client_set_unofficial_enabled(g_rcClient, g_Config.bAchievementsUnofficial ? 1 : 0);
+	rc_client_set_unpromoted_enabled(g_rcClient, g_Config.bAchievementsUnofficial ? 1 : 0);
 
 	rc_client_begin_load_game(g_rcClient, s_game_hash.c_str(), &identify_and_load_callback, nullptr);
 }
@@ -1143,15 +1376,26 @@ void SetGame(const Path &path, IdentifiedFileType fileType, FileLoader *fileLoad
 void UnloadGame() {
 	if (g_rcClient) {
 		rc_client_unload_game(g_rcClient);
+		GameDataChanged();
 		g_gamePath.clear();
 		s_game_hash.clear();
+		s_fallbackHash.clear();
+		s_lastRichPresence.clear();
+		s_lastRichPresenceCheck = 0.0;
 	}
+	// Unloading aborts a pending load, and rc_client doesn't call back for an aborted load.
+	g_isIdentifying = false;
 }
 
 void change_media_callback(int result, const char *error_message, rc_client_t *client, void *userdata) {
 	auto ac = GetI18NCategory(I18NCat::ACHIEVEMENTS);
-	NOTICE_LOG(Log::Achievements, "Change media callback: %d (%s)", result, error_message);
+	NOTICE_LOG(Log::Achievements, "Change media callback: %d (%s)", result, DeNull(error_message));
+	if (IsRetiredClient(client)) {
+		return;
+	}
 	g_isIdentifying = false;
+	// A disc of another game replaces the game data.
+	GameDataChanged();
 
 	switch (result) {
 	case RC_OK:
@@ -1169,7 +1413,7 @@ void change_media_callback(int result, const char *error_message, rc_client_t *c
 		break;
 	default:
 		// Other various errors.
-		ERROR_LOG(Log::Achievements, "Failed to identify/load game: %d (%s)", result, error_message);
+		ERROR_LOG(Log::Achievements, "Failed to identify/load game: %d (%s)", result, DeNull(error_message));
 		g_OSD.Show(OSDType::MESSAGE_ERROR, ac->T("Failed to identify game. Achievements will not unlock."), "", g_RAImageID, 6.0f);
 		break;
 	}

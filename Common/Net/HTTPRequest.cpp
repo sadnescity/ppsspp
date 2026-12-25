@@ -79,7 +79,7 @@ bool RequestManager::ReadFileFromCache(std::string_view url, std::string *data) 
 }
 
 std::shared_ptr<Request> RequestManager::StartDownload(std::string_view url, const Path &outfile, RequestFlags flags, const char *acceptMime, std::string_view name, RequestCompletionCallback completionCallback) {
-	const bool enableCache = !cacheDir_.empty() && (flags & RequestFlags::Cached24H);
+	const bool enableCache = !cacheDir_.empty() && (flags & RequestFlags::Cached15Min);
 
 	// Come up with a cache file path.
 	Path cacheFile = UrlToCachePath(url);
@@ -91,7 +91,7 @@ std::shared_ptr<Request> RequestManager::StartDownload(std::string_view url, con
 		time_t cacheFileTime;
 		if (File::GetModifTimeT(cacheFile, &cacheFileTime)) {
 			time_t now = (time_t)time_now_unix_utc();
-			if (cacheFileTime > now - 24 * 60 * 60) {
+			if (cacheFileTime > now - 15 * 60) {
 				// The file is new enough. Let's construct a fake, already finished download so we don't need
 				// to modify the calling code.
 				std::string contents;
@@ -168,11 +168,26 @@ restart:
 }
 
 void RequestManager::CancelAll() {
+	// Including ones started since the last Update (headless never calls it).
+	for (auto &iter : newDownloads_) {
+		downloads_.push_back(iter);
+	}
+	newDownloads_.clear();
 	for (size_t i = 0; i < downloads_.size(); i++) {
 		downloads_[i]->Cancel();
 	}
 	for (size_t i = 0; i < downloads_.size(); i++) {
-		downloads_[i]->Join();
+		if (downloads_[i]->Done() || !downloads_[i]->Detach()) {
+			downloads_[i]->Join();
+			continue;
+		}
+		// Still running, most likely in a DNS lookup, which cancelling can't interrupt. Joining
+		// it here blocked NativeShutdown on the UI thread until Android killed us (an ANR). It
+		// exits by itself once the lookup returns. Never freed, on purpose: the thread uses the
+		// request until then, and this can outlive the manager (it's destroyed at exit).
+		static std::vector<std::shared_ptr<Request>> *abandoned = new std::vector<std::shared_ptr<Request>>();
+		WARN_LOG(Log::HTTP, "Leaving request for %s to finish on its own", downloads_[i]->url().c_str());
+		abandoned->push_back(downloads_[i]);
 	}
 	downloads_.clear();
 }

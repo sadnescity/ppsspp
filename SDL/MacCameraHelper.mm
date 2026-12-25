@@ -57,29 +57,25 @@ void RunOnMainQueue(dispatch_block_t block) {
 }
 
 - (BOOL)ensurePermission {
-	if (@available(macOS 10.14, *)) {
-		AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
-		if (status == AVAuthorizationStatusAuthorized) {
-			return YES;
-		}
-
-		if (status == AVAuthorizationStatusNotDetermined) {
-			dispatch_semaphore_t sema = dispatch_semaphore_create(0);
-			[AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
-				(void)granted;
-				dispatch_semaphore_signal(sema);
-			}];
-			dispatch_semaphore_wait(sema, DISPATCH_TIME_FOREVER);
-			status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
-		}
-
-		if (status != AVAuthorizationStatusAuthorized) {
-			ERROR_LOG(Log::HLE, "Camera permission denied on macOS");
-			return NO;
-		}
+	AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+	if (status == AVAuthorizationStatusAuthorized) {
 		return YES;
 	}
-	// macOS < 10.14 does not require runtime permission checks.
+
+	if (status == AVAuthorizationStatusNotDetermined) {
+		dispatch_semaphore_t sema = dispatch_semaphore_create(0);
+		[AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
+			(void)granted;
+			dispatch_semaphore_signal(sema);
+		}];
+		dispatch_semaphore_wait(sema, DISPATCH_TIME_FOREVER);
+		status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+	}
+
+	if (status != AVAuthorizationStatusAuthorized) {
+		ERROR_LOG(Log::HLE, "Camera permission denied on macOS");
+		return NO;
+	}
 	return YES;
 }
 
@@ -258,9 +254,17 @@ int __mac_startCapture(int width, int height) {
 }
 
 int __mac_stopCapture() {
-	RunOnMainQueue(^{
+	// Don't wait for the main thread: on quit it waits for the emu thread, which stops the camera while
+	// shutting down the game. A late frame is fine, pushCameraImage drops it once the buffer is gone.
+	// The main queue runs blocks in order, so a following start still comes after this.
+	dispatch_block_t stop = ^{
 		[[MacCameraHelper sharedInstance] stopCapture];
-	});
+	};
+	if (pthread_main_np()) {
+		stop();
+	} else {
+		dispatch_async(dispatch_get_main_queue(), stop);
+	}
 	INFO_LOG(Log::HLE, "__mac_stopCapture");
 	return 0;
 }

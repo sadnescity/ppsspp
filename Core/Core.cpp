@@ -230,6 +230,8 @@ static std::set<CoreLifecycleFunc> lifecycleFuncs;
 // This can be read and written from ANYWHERE.
 volatile CoreState coreState = CORE_POWERDOWN;
 CoreState preGeCoreState = CORE_POWERDOWN;
+// The GE run being stepped started from the GE interrupt, not a split syscall.
+static bool geSteppingOutsideSyscall = false;
 // If true, core state has been changed, but JIT has probably not noticed yet.
 volatile bool coreStatePending = false;
 
@@ -254,10 +256,11 @@ void Core_RegisterDebugOutputListeners(std::function<void(DebugOutputChannel, st
 }
 
 void Core_SendDebugOutput(LogLevel level, std::string_view string) {
+	// Logged even with a listener: headless only passes the listener's output on when it collects a
+	// test's output, and these are crash reports.
+	GENERIC_LOG(Log::sceIo, level, "%.*s", STR_VIEW(string));
 	if (g_debugOutputListener) {
 		g_debugOutputListener(DebugOutputChannel::Debug, string);
-	} else {
-		GENERIC_LOG(Log::sceIo, level, "%.*s", STR_VIEW(string));
 	}
 }
 
@@ -336,6 +339,8 @@ void Core_ListenLifecycle(CoreLifecycleFunc func) {
 void Core_NotifyLifecycle(CoreLifecycle stage) {
 	if (stage == CoreLifecycle::STARTING) {
 		Core_ResetException();
+		// The previous game may have been shut down while stepping a GE run from its GE interrupt.
+		geSteppingOutsideSyscall = false;
 		// A step queued against the game that just went away must not run against the new one.
 		std::lock_guard<std::mutex> guard(g_stepMutex);
 		g_cpuStepQueue.clear();
@@ -456,8 +461,17 @@ void Core_RunLoopUntil(u64 globalticks) {
 
 			case DLResult::Error: // We should elegantly report the error somehow, or I guess ignore it.
 			case DLResult::Done: // Done executing for now
-				hleFinishSyscallAfterGe();
-				coreState = preGeCoreState;
+				if (geSteppingOutsideSyscall) {
+					// No syscall to finish.
+					geSteppingOutsideSyscall = false;
+				} else {
+					hleFinishSyscallAfterGe(&mipsr4k);
+				}
+				// Finishing the syscall can deliver a GE interrupt whose list stops in the GE debugger
+				// again. Then that's where we are now.
+				if (coreState != CORE_STEPPING_GE) {
+					coreState = preGeCoreState;
+				}
 				break;
 
 			default:
@@ -479,6 +493,24 @@ void Core_SwitchToGe() {
 	// TODO: This should be an atomic exchange. Or we add bitflags into coreState.
 	preGeCoreState = coreState;
 	coreState = CORE_RUNNING_GE;
+	// A syscall that didn't split ran into a GE break asked for from another thread in the meantime,
+	// and split afterwards. The list has already stopped.
+	if (gpu && gpu->IsStoppedAtDebugBreak()) {
+		GPUStepping::EnterStepping(coreState);
+	}
+}
+
+void Core_EnterGeSteppingOutsideSyscall() {
+	// From inside a GE run (an interrupt delivered while finishing a split syscall), preGeCoreState
+	// already says where to go back to.
+	if (coreState != CORE_RUNNING_GE) {
+		preGeCoreState = coreState;
+	}
+	// A CPU step that ran a syscall can deliver the interrupt. Then it's back to CPU stepping afterwards.
+	const CoreState state = coreState == CORE_STEPPING_CPU ? CORE_RUNNING_GE : coreState;
+	if (GPUStepping::EnterStepping(state)) {
+		geSteppingOutsideSyscall = true;
+	}
 }
 
 bool Core_RequestCPUStep(CPUStepType type) {
@@ -653,7 +685,10 @@ static bool Core_ProcessStepping(MIPSDebugInterface *cpu) {
 // Free-threaded (hm, possibly except tracing).
 void Core_Break(BreakReason reason, u32 relatedAddress, const BreakpointHit *hit) {
 	const CoreState state = coreState;
-	if (state != CORE_RUNNING_CPU) {
+	// REENTER_DISPATCH is still running, with a request to bounce out of the dispatcher (set by any
+	// JIT block invalidation, such as loading a module). Stepping supersedes it, so a memory
+	// exception in that window must break like any other instead of being dropped.
+	if (state != CORE_RUNNING_CPU && state != CORE_REENTER_DISPATCH) {
 		if (state == CORE_STEPPING_CPU) {
 			// Already stepping.
 			INFO_LOG(Log::CPU, "Core_Break(%s), already in break mode", BreakReasonToString(reason));
@@ -687,6 +722,7 @@ void Core_Break(BreakReason reason, u32 relatedAddress, const BreakpointHit *hit
 		// later at an address nobody is waiting for anymore. Same as gdb dropping its step-resume
 		// breakpoint, or lldb discarding the thread plan, on any stop.
 		g_breakpoints.ClearTempBreakPoint();
+		g_breakpoints.ClearSkipFirst();
 
 		// Same reasoning for a cpu.runUntilTime deadline - it belonged to the run that just ended.
 		CoreTiming::SetBreakDeadlineUs(0);
@@ -708,6 +744,22 @@ void Core_Break(BreakReason reason, u32 relatedAddress, const BreakpointHit *hit
 	System_Notify(SystemNotification::DEBUG_MODE_CHANGE);
 }
 
+void Core_ReportBreakWithoutRunning(BreakReason reason, u32 relatedAddress) {
+	if (coreState != CORE_STEPPING_CPU) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(g_stepMutex);
+	if (!g_cpuStepCommand.empty()) {
+		// A step is about to run, and its own stop will be reported.
+		return;
+	}
+	g_breakReason = reason;
+	g_breakHit = BreakpointHit{};
+	g_cpuStepCommand.reason = reason;
+	g_cpuStepCommand.relatedAddr = relatedAddress;
+	steppingCounter++;
+}
+
 // Free-threaded (or at least should be)
 void Core_Resume() {
 	// If the current PC is on a breakpoint, the user doesn't want to do nothing.
@@ -717,6 +769,7 @@ void Core_Resume() {
 
 	// Handle resuming from GE.
 	if (coreState == CORE_STEPPING_GE) {
+		GPUStepping::ResumeFromStepping();
 		coreState = CORE_RUNNING_GE;
 		Core_WakeIdleCPUThread();
 		return;
@@ -779,6 +832,7 @@ const char *ExceptionTypeAsString(MIPSExceptionType type) {
 	case MIPSExceptionType::BREAK: return "Break";
 	case MIPSExceptionType::BAD_EXEC_ADDR: return "Bad Execution Address";
 	case MIPSExceptionType::FPU: return "FPU Exception";
+	case MIPSExceptionType::HLE: return "HLE Error";
 	default: return "N/A";
 	}
 }
@@ -835,7 +889,16 @@ static std::string ModuleAddressSuffix(u32 address) {
 	}
 }
 
-void Core_MemoryException(u32 address, u32 accessSize, u32 pc, MemoryExceptionType type, std::string_view additionalInfo) {
+// Only the first exception since the last resume is kept, as it's the one to show and report. A JIT
+// block runs to its end after Core_Break(), and later exceptions in it are consequences. Overwriting
+// would also race with the UI thread, which reads the info once the core has stopped.
+static void RecordException(const MIPSExceptionInfo &e) {
+	if (g_exceptionInfo.type == MIPSExceptionType::NONE) {
+		g_exceptionInfo = e;
+	}
+}
+
+void Core_MemoryException(u32 address, u32 accessSize, u32 pc, MemoryExceptionType type, std::string_view additionalInfo, bool halting) {
 	// In jit, we only flush PC when bIgnoreBadMemAccess is off.
 	char pcDetails[128];
 	pcDetails[0] = 0;
@@ -873,19 +936,30 @@ void Core_MemoryException(u32 address, u32 accessSize, u32 pc, MemoryExceptionTy
 		break;
 	}
 
+	// Ignore and Log both let the guest run on, so they share the fault handler's per-frame limit.
+	bool tooManyThisFrame = false;
+	if (!halting && action != ExceptionAction::Break) {
+		if (Memory::IgnoredBadAccessLimitReached()) {
+			tooManyThisFrame = true;
+			halting = true;
+		} else {
+			Memory::CountIgnoredBadAccess();
+		}
+	}
+
 	const char *desc = MemoryExceptionTypeAsString(type);
 	char msg[512];
-	snprintf(msg, sizeof(msg), "%s: SIGSEGV at %08x%s (size: %d bytes) %s\nHost:%.*s", desc, address, addressSuffix.c_str(), accessSize, pcDetails, STR_VIEW(additionalInfo));
-	if (action == ExceptionAction::Ignore) {
+	snprintf(msg, sizeof(msg), "%s: SIGSEGV at %08x%s (size: %d bytes) %s\nHost:%.*s%s", desc, address, addressSuffix.c_str(), accessSize, pcDetails, STR_VIEW(additionalInfo),
+		tooManyThisFrame ? StringFromFormat(" (over %d ignored bad accesses in one frame)", Memory::MaxIgnoredBadAccessesPerFrame()).c_str() : "");
+	if (action == ExceptionAction::Ignore && !halting) {
 		Core_SendDebugOutput(LogLevel::LWARNING, msg);
 		return;
 	}
 	const std::string stackTrace = FormatStackTrace(WalkCurrentStack(-1));
 	// Do the most detailed logging we can.
 	Core_SendDebugOutput(LogLevel::LERROR, StringFromFormat("%sMIPS call stack:\n%s", msg, stackTrace.c_str()));
-	if (action == ExceptionAction::Break) {
-		MIPSExceptionInfo &e = g_exceptionInfo;
-		e = {};
+	if (action == ExceptionAction::Break || halting) {
+		MIPSExceptionInfo e{};
 		e.type = MIPSExceptionType::MEMORY;
 		e.info.clear();
 		e.memory_type = type;
@@ -893,6 +967,7 @@ void Core_MemoryException(u32 address, u32 accessSize, u32 pc, MemoryExceptionTy
 		e.accessSize = accessSize;
 		e.stackTrace = stackTrace;
 		e.pc = pc;
+		RecordException(e);
 		Core_Break(BreakReason::MemoryException, address);
 	}
 }
@@ -951,8 +1026,7 @@ void Core_MemoryExceptionHLE(MIPSState *mips, u32 address, u32 accessSize, Memor
 	const std::string stackTrace = FormatStackTrace(WalkCurrentStack(-1));
 	Core_SendDebugOutput(LogLevel::LERROR, StringFromFormat("%s\n%s", msg, stackTrace.c_str()));
 	if (action == ExceptionAction::Break) {
-		MIPSExceptionInfo &e = g_exceptionInfo;
-		e = {};
+		MIPSExceptionInfo e{};
 		e.type = MIPSExceptionType::MEMORY;
 		e.info.clear();
 		e.memory_type = type;
@@ -960,6 +1034,7 @@ void Core_MemoryExceptionHLE(MIPSState *mips, u32 address, u32 accessSize, Memor
 		e.accessSize = accessSize;
 		e.stackTrace = stackTrace;
 		e.pc = pc;
+		RecordException(e);
 		Core_Break(BreakReason::MemoryException, address);
 	}
 }
@@ -1021,8 +1096,7 @@ void Core_ExecException(u32 address, u32 pc, ExecExceptionType type) {
 		Core_SendDebugOutput(LogLevel::LERROR, StringFromFormat("%s\nMIPS call stack:\n%s", msg, stackTrace.c_str()));
 	}
 
-	MIPSExceptionInfo &e = g_exceptionInfo;
-	e = {};
+	MIPSExceptionInfo e{};
 	e.type = MIPSExceptionType::BAD_EXEC_ADDR;
 	e.info.clear();
 	e.exec_type = type;
@@ -1031,12 +1105,26 @@ void Core_ExecException(u32 address, u32 pc, ExecExceptionType type) {
 	e.pc = pc;
 	// This just records the closest value that could be useful as reference.
 	e.ra = currentMIPS->r[MIPS_REG_RA];
+	e.stackTrace = stackTrace;
+	RecordException(e);
 	Core_Break(BreakReason::CpuException, address);
 }
 
+// Ignore and Log let the guest run on. A guest looping on an exception stretches a frame out for seconds
+// (an ANR on Android), like bad accesses do, so past the same limit per frame we break instead.
+static bool TooManyIgnoredThisFrame(ExceptionAction action) {
+	if (action == ExceptionAction::Break) {
+		return false;
+	}
+	if (Memory::IgnoredBadAccessLimitReached()) {
+		return true;
+	}
+	Memory::CountIgnoredBadAccess();
+	return false;
+}
+
 void Core_BreakException(u32 pc) {
-	MIPSExceptionInfo &e = g_exceptionInfo;
-	e = {};
+	MIPSExceptionInfo e{};
 	e.type = MIPSExceptionType::BREAK;
 	e.info.clear();
 	e.pc = pc;
@@ -1046,7 +1134,11 @@ void Core_BreakException(u32 pc) {
 	char msg[512];
 	snprintf(msg, sizeof(msg), "CPU exception: break instruction hit at %08x%s. Ignoring (use --break=log for more details or --break=break to break)", pc, pcSuffix.c_str());
 
-	const ExceptionAction action = ResolveExceptionAction((ExceptionAction)g_Config.iExceptionActionBreak);
+	ExceptionAction action = ResolveExceptionAction((ExceptionAction)g_Config.iExceptionActionBreak);
+	if (TooManyIgnoredThisFrame(action)) {
+		snprintf(msg, sizeof(msg), "CPU exception: break instruction hit at %08x%s (over %d ignored in one frame)", pc, pcSuffix.c_str(), Memory::MaxIgnoredBadAccessesPerFrame());
+		action = ExceptionAction::Break;
+	}
 	if (action == ExceptionAction::Ignore) {
 		// Simplest logging and continue.
 		Core_SendDebugOutput(LogLevel::LINFO, StringFromFormat("Ignoring CPU exception: break instruction hit at %08x%s", pc, pcSuffix.c_str()));
@@ -1055,9 +1147,25 @@ void Core_BreakException(u32 pc) {
 
 	const std::string stackTrace = FormatStackTrace(WalkCurrentStack(-1));
 	Core_SendDebugOutput(LogLevel::LERROR, StringFromFormat("%s\n%s", msg, stackTrace.c_str()));
+	e.stackTrace = stackTrace;
 	if (action == ExceptionAction::Break) {
+		RecordException(e);
 		Core_Break(BreakReason::BreakInstruction, currentMIPS->pc);
 	}
+}
+
+void Core_HLEError(std::string_view message) {
+	const std::string stackTrace = FormatStackTrace(WalkCurrentStack(-1));
+	Core_SendDebugOutput(LogLevel::LERROR, StringFromFormat("HLE error: %.*s\n%s", STR_VIEW(message), stackTrace.c_str()));
+
+	MIPSExceptionInfo e{};
+	e.type = MIPSExceptionType::HLE;
+	e.info = message;
+	e.stackTrace = stackTrace;
+	e.pc = currentMIPS->pc;
+	e.ra = currentMIPS->r[MIPS_REG_RA];
+	RecordException(e);
+	Core_UpdateState(CORE_RUNTIME_ERROR);
 }
 
 // We can't actually deliver the trap to the game's exception handler - nothing in PPSSPP emulates
@@ -1069,25 +1177,29 @@ void Core_FPUException(u32 pc, FPUExceptionType type) {
 	const char *desc = FPUExceptionTypeAsString(type);
 	const std::string pcSuffix = ModuleAddressSuffix(pc);
 
-	const ExceptionAction action = ResolveExceptionAction((ExceptionAction)g_Config.iExceptionActionBreak);
+	ExceptionAction action = ResolveExceptionAction((ExceptionAction)g_Config.iExceptionActionBreak);
+	const bool tooMany = TooManyIgnoredThisFrame(action);
+	if (tooMany) {
+		action = ExceptionAction::Break;
+	}
 	if (action == ExceptionAction::Ignore) {
 		Core_SendDebugOutput(LogLevel::LINFO, StringFromFormat("Ignoring FPU exception: %s at %08x%s", desc, pc, pcSuffix.c_str()));
 		return;
 	}
 
 	char msg[512];
-	snprintf(msg, sizeof(msg), "FPU exception: %s at %08x%s, unmasked in fcr31 (%08x)", desc, pc, pcSuffix.c_str(), currentMIPS->fcr31);
+	snprintf(msg, sizeof(msg), "FPU exception: %s at %08x%s, unmasked in fcr31 (%08x)%s", desc, pc, pcSuffix.c_str(), currentMIPS->fcr31, tooMany ? " (too many ignored in one frame)" : "");
 
 	const std::string stackTrace = FormatStackTrace(WalkCurrentStack(-1));
 	Core_SendDebugOutput(LogLevel::LERROR, StringFromFormat("%s\nMIPS call stack:\n%s", msg, stackTrace.c_str()));
 	if (action == ExceptionAction::Break) {
-		MIPSExceptionInfo &e = g_exceptionInfo;
-		e = {};
+		MIPSExceptionInfo e{};
 		e.type = MIPSExceptionType::FPU;
 		e.info.clear();
 		e.fpu_type = type;
 		e.stackTrace = stackTrace;
 		e.pc = pc;
+		RecordException(e);
 		Core_Break(BreakReason::CpuException, pc);
 	}
 }

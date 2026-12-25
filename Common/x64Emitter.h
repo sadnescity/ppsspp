@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <vector>
 
 #include "Common/CommonTypes.h"
 #include "Common/Log.h"
@@ -153,6 +154,54 @@ enum FloatRound {
 };
 
 class XEmitter;
+
+// Describes a jitted function's prologue as Win64 unwind codes (the UNWIND_INFO format), so that
+// stack walkers (profilers, debuggers) can step over its frame. Record each prologue instruction
+// right after emitting it, with the code pointer after it.
+class X64UnwindInfo {
+public:
+	void Begin(const u8 *start);
+	void PushNonVol(const u8 *after, X64Reg reg);
+	void Alloc(const u8 *after, u32 size);
+	// rspOffset is from RSP once the prologue's allocations are done.
+	void SaveXmm128(const u8 *after, X64Reg reg, u32 rspOffset);
+	// Sets reg to RSP (frame offset 0). Later stack changes need no codes.
+	void SetFramePointer(const u8 *after, X64Reg reg);
+	void End(const u8 *end) {
+		end_ = end;
+	}
+
+	// The same frame for code that runs inside it without a prologue of its own, like jitted blocks
+	// running in the dispatcher's frame.
+	X64UnwindInfo InFrame(const u8 *start, const u8 *end) const;
+
+	// The UNWIND_INFO, to be placed 4-byte aligned.
+	std::vector<u8> Serialize() const;
+
+	const u8 *Start() const {
+		return start_;
+	}
+	const u8 *End() const {
+		return end_;
+	}
+
+private:
+	struct Code {
+		u8 offset;
+		u8 op;
+		u8 info;
+		u8 slots;
+		u32 operand;
+	};
+
+	void Add(const u8 *after, u8 op, u8 info, u8 slots = 1, u32 operand = 0);
+
+	const u8 *start_ = nullptr;
+	const u8 *end_ = nullptr;
+	std::vector<Code> codes_;
+	u8 prologSize_ = 0;
+	u8 frameReg_ = 0;
+};
 
 // RIP addressing does not benefit from micro op fusion on Core arch
 struct OpArg
@@ -1412,14 +1461,17 @@ public:
 	void ABI_CallFunctionC(const void *func, u32 param1);
 	void ABI_CallFunctionCC(const void *func, u32 param1, u32 param2);
 	void ABI_CallFunctionCCC(const void *func, u32 param1, u32 param2, u32 param3);
+	void ABI_CallFunctionCP(const void *func, u32 param1, void *param2);
 	void ABI_CallFunctionCCP(const void *func, u32 param1, u32 param2, void *param3);
 	void ABI_CallFunctionCCCP(const void *func, u32 param1, u32 param2, u32 param3, void *param4);
 	void ABI_CallFunctionP(const void *func, void *param1);
 	void ABI_CallFunctionPA(const void *func, void *param1, const Gen::OpArg &arg2);
 	void ABI_CallFunctionPAA(const void *func, void *param1, const Gen::OpArg &arg2, const Gen::OpArg &arg3);
+	void ABI_CallFunctionPP(const void *func, void *param1, void *param2);
 	void ABI_CallFunctionPPC(const void *func, void *param1, void *param2, u32 param3);
 	void ABI_CallFunctionAC(const void *func, const Gen::OpArg &arg1, u32 param2);
 	void ABI_CallFunctionACC(const void *func, const Gen::OpArg &arg1, u32 param2, u32 param3);
+	void ABI_CallFunctionACCP(const void *func, const Gen::OpArg &arg1, u32 param2, u32 param3, void *param4);
 	void ABI_CallFunctionA(const void *func, const Gen::OpArg &arg1);
 	void ABI_CallFunctionAA(const void *func, const Gen::OpArg &arg1, const Gen::OpArg &arg2);
 
@@ -1434,7 +1486,8 @@ public:
 
 	// A function that doesn't have any control over what it will do to regs,
 	// such as the dispatcher, should be surrounded by these.
-	void ABI_PushAllCalleeSavedRegsAndAdjustStack();
+	// On Win64, records the prologue in unwind if given.
+	void ABI_PushAllCalleeSavedRegsAndAdjustStack(X64UnwindInfo *unwind = nullptr);
 	void ABI_PopAllCalleeSavedRegsAndAdjustStack();
 
 	// A function that doesn't know anything about it's surroundings, should
@@ -1466,7 +1519,7 @@ public:
 
 class XCodeBlock : public CodeBlock<XEmitter> {
 public:
-	void PoisonMemory(int offset) override;
+	void PoisonMemory(int offset, int end) override;
 	bool RipAccessible(const void *ptr) const {
 		// For debugging
 		// return false;

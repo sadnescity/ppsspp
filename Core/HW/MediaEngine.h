@@ -52,6 +52,9 @@ bool InitFFmpeg();
 
 class MediaEngine {
 public:
+	// Also the most DoState accepts.
+	static constexpr int MAX_RINGBUFFER_SIZE = 64 * 1024 * 1024;
+
 	MediaEngine();
 	~MediaEngine();
 
@@ -149,7 +152,7 @@ private:
 	// used for audio type 
 	int m_audioType;
 
-	int m_ringbuffersize;
+	int m_ringbuffersize = 0;
 
 	u8 m_mpegheader[0x10000];  // TODO: Allocate separately
 	int m_mpegheaderReadPos = 0;

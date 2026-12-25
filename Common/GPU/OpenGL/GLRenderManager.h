@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -30,6 +31,8 @@ constexpr int MAX_GL_TEXTURE_SLOTS = 8;
 
 class GLRTexture {
 public:
+	GLRTexture(const GLRTexture &) = delete;
+	GLRTexture &operator=(const GLRTexture &) = delete;
 	GLRTexture(const Draw::DeviceCaps &caps, int width, int height, int depth, int numMips);
 	~GLRTexture();
 
@@ -53,6 +56,8 @@ public:
 
 class GLRFramebuffer {
 public:
+	GLRFramebuffer(const GLRFramebuffer &) = delete;
+	GLRFramebuffer &operator=(const GLRFramebuffer &) = delete;
 	GLRFramebuffer(const Draw::DeviceCaps &caps, int _width, int _height, bool z_stencil, const char *tag)
 		: color_texture(caps, _width, _height, 1, 1), z_stencil_texture(caps, _width, _height, 1, 1),
 		width(_width), height(_height), z_stencil_(z_stencil) {
@@ -83,6 +88,8 @@ private:
 
 class GLRShader {
 public:
+	GLRShader(const GLRShader &) = delete;
+	GLRShader &operator=(const GLRShader &) = delete;
 	explicit GLRShader(std::string_view _desc) : desc(_desc) {}
 	~GLRShader() {
 		if (shader) {
@@ -116,6 +123,9 @@ public:
 
 class GLRProgram {
 public:
+	GLRProgram() = default;
+	GLRProgram(const GLRProgram &) = delete;
+	GLRProgram &operator=(const GLRProgram &) = delete;
 	~GLRProgram() {
 		if (deleteCallback_) {
 			deleteCallback_(deleteParam_);
@@ -190,9 +200,12 @@ public:
 		GLenum type;
 		GLboolean normalized;
 		intptr_t offset;
+		// 1: from the draw's second vertex buffer, with stride1.
+		int stream = 0;
 	};
 	std::vector<Entry> entries;
 	int stride;
+	int stride1 = 0;
 	int semanticsMask_ = 0;
 };
 
@@ -205,6 +218,13 @@ enum class GLRRunType {
 
 class GLRenderManager;
 class GLPushBuffer;
+
+// What a texture slot was last bound to: a texture, or a framebuffer's color or depth.
+struct GLRTextureBinding {
+	GLRTexture *texture;
+	GLRFramebuffer *framebuffer;
+	int aspect;
+};
 
 // These are enqueued from the main thread, and the render thread pops them off
 struct GLRRenderThreadTask {
@@ -239,6 +259,11 @@ public:
 	void ThreadStart(Draw::DrawContext *draw);
 	void ThreadEnd();
 	bool ThreadFrame();  // False means it's time to exit.
+	// True if ThreadFrame() has queued work and will not block on an empty queue.
+	bool HasQueuedThreadWork() {
+		std::lock_guard<std::mutex> lock(pushMutex_);
+		return !renderThreadQueue_.empty();
+	}
 
 	void NotifyEmuThreadExit();
 
@@ -336,13 +361,14 @@ public:
 		return step.create_program.program;
 	}
 
-	GLRInputLayout *CreateInputLayout(const std::vector<GLRInputLayout::Entry> &entries, int stride) {
+	GLRInputLayout *CreateInputLayout(const std::vector<GLRInputLayout::Entry> &entries, int stride, int stride1 = 0) {
 		std::lock_guard<std::mutex> lock(initStepsMutex_);
 		GLRInitStep &step = initSteps_.push_uninitialized();
 		step.stepType = GLRInitStepType::CREATE_INPUT_LAYOUT;
 		step.create_input_layout.inputLayout = new GLRInputLayout();
 		step.create_input_layout.inputLayout->entries = entries;
 		step.create_input_layout.inputLayout->stride = stride;
+		step.create_input_layout.inputLayout->stride1 = stride1;
 		for (auto &iter : step.create_input_layout.inputLayout->entries) {
 			step.create_input_layout.inputLayout->semanticsMask_ |= 1 << iter.location;
 		}
@@ -498,6 +524,20 @@ public:
 		data.cmd = GLRRenderCommand::BINDTEXTURE;
 		data.texture.slot = slot;
 		data.texture.texture = tex;
+		textureBindings_[slot] = { tex, nullptr, 0 };
+	}
+
+	// GL texture bindings carry over from one render pass to the next, so a pass recorded in between
+	// (like a copy drawn with Draw2D) leaves its own texture bound. These let a caller put back what it had.
+	GLRTextureBinding GetTextureBinding(int slot) const {
+		return textureBindings_[slot];
+	}
+	void RestoreTextureBinding(int slot, const GLRTextureBinding &binding) {
+		if (binding.framebuffer) {
+			BindFramebufferAsTexture(binding.framebuffer, slot, binding.aspect);
+		} else {
+			BindTexture(slot, binding.texture);
+		}
 	}
 
 	void BindProgram(GLRProgram *program) {
@@ -637,20 +677,6 @@ public:
 		memcpy(data.uniformMatrix4.m, udata, sizeof(float) * 16);
 	}
 
-	void SetUniformM4x4Stereo(const char *name, const GLint *loc, const float *left, const float *right) {
-		_dbg_assert_(curRenderStep_ && curRenderStep_->stepType == GLRStepType::RENDER);
-#ifdef _DEBUG
-		_dbg_assert_(curProgram_);
-#endif
-		GLRRenderData &data = curRenderStep_->commands.push_uninitialized();
-		data.cmd = GLRRenderCommand::UNIFORMSTEREOMATRIX;
-		data.uniformStereoMatrix4.name = name;
-		data.uniformStereoMatrix4.loc = loc;
-		data.uniformStereoMatrix4.mData = new float[32];
-		memcpy(&data.uniformStereoMatrix4.mData[0], left, sizeof(float) * 16);
-		memcpy(&data.uniformStereoMatrix4.mData[16], right, sizeof(float) * 16);
-	}
-
 	void SetUniformM4x4(const char *name, const float *udata) {
 		_dbg_assert_(curRenderStep_ && curRenderStep_->stepType == GLRStepType::RENDER);
 #ifdef _DEBUG
@@ -777,32 +803,39 @@ public:
 		data.clear.scissorY = scissorY;
 		data.clear.scissorW = scissorW;
 		data.clear.scissorH = scissorH;
+		curRenderStep_->render.numDraws++;
 	}
 
-	void Draw(GLRInputLayout *inputLayout, GLRBuffer *vertexBuffer, uint32_t vertexOffset, GLenum mode, int first, int count) {
+	// vertexBuffer1 is for the input layout's stream 1 entries, if it has any.
+	void Draw(GLRInputLayout *inputLayout, GLRBuffer *vertexBuffer, uint32_t vertexOffset, GLenum mode, int first, int count, GLRBuffer *vertexBuffer1 = nullptr, uint32_t vertexOffset1 = 0) {
 		_dbg_assert_(vertexBuffer && curRenderStep_ && curRenderStep_->stepType == GLRStepType::RENDER);
 		GLRRenderData &data = curRenderStep_->commands.push_uninitialized();
 		data.cmd = GLRRenderCommand::DRAW;
 		data.draw.inputLayout = inputLayout;
 		data.draw.vertexOffset = vertexOffset;
 		data.draw.vertexBuffer = vertexBuffer;
+		data.draw.vertexBuffer1 = vertexBuffer1;
+		data.draw.vertexOffset1 = vertexOffset1;
 		data.draw.indexBuffer = nullptr;
 		data.draw.mode = mode;
 		data.draw.first = first;
 		data.draw.count = count;
 		data.draw.indexType = 0;
+		curRenderStep_->render.numDraws++;
 	}
 
 	// Would really love to have a basevertex parameter, but impossible in unextended GLES, without glDrawElementsBaseVertex, unfortunately.
 	// If maxIndex is known (>= 0), it's passed on to the driver through glDrawRangeElements, which saves drivers that need the index
 	// range (like Panfrost) from scanning the index data on the CPU for every draw.
-	void DrawIndexed(GLRInputLayout *inputLayout, GLRBuffer *vertexBuffer, uint32_t vertexOffset, GLRBuffer *indexBuffer, uint32_t indexOffset, GLenum mode, int count, GLenum indexType, int instances = 1, int maxIndex = -1) {
+	void DrawIndexed(GLRInputLayout *inputLayout, GLRBuffer *vertexBuffer, uint32_t vertexOffset, GLRBuffer *indexBuffer, uint32_t indexOffset, GLenum mode, int count, GLenum indexType, int instances = 1, int maxIndex = -1, GLRBuffer *vertexBuffer1 = nullptr, uint32_t vertexOffset1 = 0) {
 		_dbg_assert_(vertexBuffer && indexBuffer && curRenderStep_ && curRenderStep_->stepType == GLRStepType::RENDER);
 		GLRRenderData &data = curRenderStep_->commands.push_uninitialized();
 		data.cmd = GLRRenderCommand::DRAW;
 		data.draw.inputLayout = inputLayout;
 		data.draw.vertexOffset = vertexOffset;
 		data.draw.vertexBuffer = vertexBuffer;
+		data.draw.vertexBuffer1 = vertexBuffer1;
+		data.draw.vertexOffset1 = vertexOffset1;
 		data.draw.indexBuffer = indexBuffer;
 		data.draw.indexOffset = indexOffset;
 		data.draw.mode = mode;
@@ -810,6 +843,17 @@ public:
 		data.draw.indexType = indexType;
 		data.draw.instances = instances;
 		data.draw.maxIndex = maxIndex;
+		curRenderStep_->render.numDraws++;
+	}
+
+	// Counts clears too. Unlike in Vulkan, where they merge into the pass's load action, they're commands here.
+	int GetCurrentPassDrawCount() const {
+		return curRenderStep_ && curRenderStep_->stepType == GLRStepType::RENDER ? curRenderStep_->render.numDraws : -1;
+	}
+
+	void WaitForPreviousPasses() {
+		_dbg_assert_(curRenderStep_ && curRenderStep_->stepType == GLRStepType::RENDER);
+		curRenderStep_->render.waitForPrevious = true;
 	}
 
 	enum { MAX_INFLIGHT_FRAMES = 3 };
@@ -826,6 +870,10 @@ public:
 		targetWidth_ = width;
 		targetHeight_ = height;
 		queueRunner_.Resize(width, height);
+	}
+
+	void ForgetBoundFramebuffers() {
+		queueRunner_.ForgetBoundFramebuffers();
 	}
 
 	void UnregisterPushBuffer(GLPushBuffer *buffer) {
@@ -861,12 +909,6 @@ public:
 		return queueRunner_.GetGLString(name);
 	}
 
-	// Used during Android-style ugly shutdown. No need to have a way to set it back because we'll be
-	// destroyed.
-	void SetSkipGLCalls() {
-		skipGLCalls_ = true;
-	}
-
 	int GetNumSteps() const {
 		return (int)steps_.size();
 	}
@@ -890,6 +932,7 @@ private:
 	bool insideFrame_ = false;
 
 	GLRStep *curRenderStep_ = nullptr;
+	GLRTextureBinding textureBindings_[MAX_GL_TEXTURE_SLOTS]{};
 	std::vector<GLRStep *> steps_;
 	// Guards initSteps_. Recorded into from the emu thread, but also from the loader thread during
 	// boot (InitGPU runs there, and GL has to record device object creation rather than just doing
@@ -921,7 +964,6 @@ private:
 	bool syncDone_ = false;
 
 	GLDeleter deleter_;
-	bool skipGLCalls_ = false;
 
 	int curFrame_ = 0;
 

@@ -23,6 +23,7 @@
 #include "Common/Log.h"
 #include "Common/Thread/ThreadUtil.h"
 #include "Common/Data/Encoding/Utf8.h"
+#include "Common/StringUtils.h"
 
 AttachDetachFunc g_attach;
 AttachDetachFunc g_detach;
@@ -57,7 +58,9 @@ void RegisterAttachDetach(AttachDetachFunc attach, AttachDetachFunc detach) {
 #include <pthread.h>
 #include <sys/types.h>
 #include <unistd.h>
+#if !PPSSPP_PLATFORM(SWITCH)
 #include <sys/syscall.h>
+#endif // !PPSSPP_PLATFORM(SWITCH)
 #endif
 
 #if defined(__DragonFly__) || defined(__FreeBSD__) || defined(__OpenBSD__)
@@ -68,6 +71,8 @@ void RegisterAttachDetach(AttachDetachFunc attach, AttachDetachFunc detach) {
 
 #ifdef TLS_SUPPORTED
 static thread_local const char *curThreadName;
+// A copy, since callers may pass a temporary.
+static thread_local char curThreadNameBuf[64];
 #endif
 
 #ifdef __MINGW32__
@@ -151,7 +156,8 @@ void SetCurrentThreadName(const char *threadName) {
 
 	// Set the locally known threadname using a thread local variable.
 #ifdef TLS_SUPPORTED
-	curThreadName = threadName;
+	truncate_cpy(curThreadNameBuf, threadName);
+	curThreadName = curThreadNameBuf;
 #endif
 }
 
@@ -217,7 +223,7 @@ void AssertCurrentThreadName(const char *threadName) {
 }
 
 int GetCurrentThreadIdForDebug() {
-#if __LIBRETRO__
+#if __LIBRETRO__ || PPSSPP_PLATFORM(SWITCH)
 	// Not sure why gettid() would not be available, but it isn't.
 	// The return value of this function is only used in unit tests anyway...
 	return 1;

@@ -13,6 +13,7 @@
 #include <set>
 
 #include "Common/CommonTypes.h"
+#include "Common/UI/IconCache.h"  // for ICON_MAX_AGE_DEFAULT
 #include "Core/Loaders.h"  // for IdentifiedFileType
 
 class Path;
@@ -20,6 +21,7 @@ class PointerWrap;
 class FileLoader;
 
 struct rc_client_t;
+struct rc_client_async_handle_t;
 
 namespace Achievements {
 
@@ -70,6 +72,13 @@ bool RAIntegrationDirty();
 // Will of course return nullptr if not active.
 rc_client_t *GetClient();
 
+// Identifies the current client, for AbortAsync(). 0 if there is none.
+uint32_t GetClientID();
+// Aborts an async call made on the client GetClientID() returned when it was started. Shutdown() can
+// keep that client alive after GetClient() has moved on, so aborting on GetClient() could miss it.
+// Does nothing if the client is gone, since a destroyed client's callbacks don't run.
+void AbortAsync(uint32_t clientID, rc_client_async_handle_t *handle);
+
 void Initialize();
 void InitializeRAIntegration(void *windowHandle);  // This must be call after the main window exists.
 void UpdateSettings();
@@ -78,11 +87,13 @@ bool LoginProblems(std::string *errorString);
 bool HasToken();
 
 /// Called when the system is being shut down. If Shutdown() returns false, the shutdown should be aborted if possible.
-bool Shutdown();
+/// With waitForRequests, a client with requests in flight is kept alive until they complete (see Idle()).
+/// Pass false only when pending requests are about to be cancelled, as at app exit.
+bool Shutdown(bool waitForRequests = true);
 
-void DownloadImageIfMissing(std::string_view url);
+void DownloadImageIfMissing(std::string_view url, double maxAge = ICON_MAX_AGE_DEFAULT);
 
-/// Called once a frame at vsync time on the CPU thread, during gameplay.
+/// Called on the CPU thread whenever the game flips the display (not at every vsync), during gameplay.
 void FrameUpdate();
 
 /// Called every frame to let background processing happen.
@@ -100,6 +111,10 @@ void Logout();
 void SetGame(const Path &path, IdentifiedFileType fileType, FileLoader *fileLoader);
 void ChangeUMD(const Path &path, FileLoader *fileLoader);  // for in-game UMD change
 void UnloadGame();  // Call when leaving a game.
+
+// Goes up whenever rc_client's game data (achievements, leaderboards) is freed or replaced. UI that keeps
+// pointers into that data must drop them when this changes.
+int GameDataGeneration();
 
 Statistics GetStatistics();
 

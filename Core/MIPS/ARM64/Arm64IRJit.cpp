@@ -20,10 +20,18 @@
 #if PPSSPP_ARCH(ARM64) || (PPSSPP_PLATFORM(WINDOWS) && !defined(__LIBRETRO__))
 
 #include <cstddef>
+#include <map>
 #include "Core/MemMap.h"
 #include "Core/MIPS/MIPSTables.h"
 #include "Core/MIPS/ARM64/Arm64IRJit.h"
 #include "Core/MIPS/ARM64/Arm64IRRegCache.h"
+
+#if PPSSPP_PLATFORM(WINDOWS) && PPSSPP_ARCH(ARM64) && !PPSSPP_PLATFORM(UWP)
+#define ARM64JIT_UNWIND_TABLE 1
+#include "Common/CommonWindows.h"
+#else
+#define ARM64JIT_UNWIND_TABLE 0
+#endif
 
 #include <algorithm>
 // for std::min
@@ -38,24 +46,85 @@ static constexpr int MIN_BLOCK_NORMAL_LEN = 12;
 // As long as we can fit a B, we should be fine.
 static constexpr int MIN_BLOCK_EXIT_LEN = 4;
 
-Arm64JitBackend::Arm64JitBackend(JitOptions &jitopt, IRBlockCache &blocks)
-	: IRNativeBackend(blocks), jo(jitopt), regs_(&jo), fp_(this) {
-	// Automatically disable incompatible options.
-	if (((intptr_t)Memory::base & 0x00000000FFFFFFFFUL) != 0) {
-		jo.enablePointerify = false;
-	}
+Arm64JitBackend::Arm64JitBackend(JitOptions &jitopt)
+	: jo(jitopt), regs_(&jo), fp_(this) {
+	// Automatically disable incompatible options. Pointerify also depends on the CPU's memory base,
+	// checked in GenerateFixedCode().
 	jo.optimizeForInterpreter = false;
 #ifdef MASKED_PSP_MEMORY
 	jo.enablePointerify = false;
 #endif
 
 	// Since we store the offset, this is as big as it can be.
-	AllocCodeSpace(1024 * 1024 * 16);
+	AllocCodeSpace(NATIVE_CODE_SPACE_SIZE);
 
 	regs_.Init(this, &fp_);
 }
 
-Arm64JitBackend::~Arm64JitBackend() {}
+Arm64JitBackend::~Arm64JitBackend() {
+	UnregisterUnwindInfo();
+}
+
+void Arm64JitBackend::EmitUnwindInfo(const Arm64UnwindInfo &blockFrame) {
+	unwindTableData_.clear();
+#if ARM64JIT_UNWIND_TABLE
+	auto emit = [&](const Arm64UnwindInfo &info) {
+		std::vector<u8> data = info.Serialize();
+		const u8 *at = GetCodePtr();
+		for (size_t i = 0; i < data.size(); i += 4) {
+			u32 word;
+			memcpy(&word, &data[i], 4);
+			Write32(word);
+		}
+		return (uint32_t)GetOffset(at);
+	};
+	const u8 *lastEnd = nullptr;
+	auto add = [&](const u8 *start, const u8 *end, uint32_t data) {
+		// The table must be sorted, without overlaps.
+		_assert_(start < end && (!lastEnd || start >= lastEnd));
+		lastEnd = end;
+		unwindTableData_.push_back((uint32_t)GetOffset(start));
+		// The low bits (the flag) are 0: an .xdata record, not packed data.
+		unwindTableData_.push_back(data);
+	};
+
+	for (const Arm64UnwindInfo &info : unwind_)
+		add(info.Start(), info.End(), emit(info));
+
+	// The blocks are the rest of the space, after the two records below, in pieces as long as one
+	// record can describe. All but the last are the longest, so they share one.
+	const size_t recordSize = blockFrame.InFrame(nullptr, (const u8 *)4).Serialize().size();
+	const u8 *blocksStart = GetCodePtr() + 2 * recordSize;
+	const u8 *blocksEnd = GetBasePtr() + GetRegionSize();
+	const size_t pieceLength = Arm64UnwindInfo::MAX_FUNCTION_LENGTH;
+	size_t lastLength = (blocksEnd - blocksStart) % pieceLength;
+	if (lastLength == 0)
+		lastLength = pieceLength;
+	uint32_t fullData = emit(blockFrame.InFrame(blocksStart, blocksStart + pieceLength));
+	uint32_t lastData = emit(blockFrame.InFrame(blocksStart, blocksStart + lastLength));
+	_assert_(GetCodePtr() == blocksStart);
+	for (const u8 *p = blocksStart; p < blocksEnd; p += pieceLength) {
+		bool last = (size_t)(blocksEnd - p) <= pieceLength;
+		add(p, last ? blocksEnd : p + pieceLength, last ? lastData : fullData);
+	}
+#endif
+}
+
+void Arm64JitBackend::RegisterUnwindInfo() {
+	UnregisterUnwindInfo();
+#if ARM64JIT_UNWIND_TABLE
+	static_assert(sizeof(RUNTIME_FUNCTION) == 2 * sizeof(uint32_t), "RUNTIME_FUNCTION layout");
+	if (!unwindTableData_.empty())
+		unwindTable_ = RegisterFunctionTable(unwindTableData_.data(), (uint32_t)(unwindTableData_.size() / 2), GetBasePtr(), GetRegionSize());
+#endif
+}
+
+void Arm64JitBackend::UnregisterUnwindInfo() {
+#if ARM64JIT_UNWIND_TABLE
+	UnregisterFunctionTable(unwindTable_);
+	unwindTable_ = nullptr;
+#endif
+}
 
 void Arm64JitBackend::UpdateFCR31(MIPSState *mipsState) {
 	currentRoundingFunc_ = convertS0ToSCRATCH1_[mipsState->fcr31 & 3];
@@ -66,14 +135,39 @@ static void NoBlockExits() {
 }
 
 // TODO: Much of this function should be merged with the same function for the other backends.
-bool Arm64JitBackend::CompileBlock(IRBlockCache *irBlockCache, int block_num) {
+bool Arm64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *instructions, int count) {
 	if (GetSpaceLeft() < 0x800)
 		return false;
 
-	IRBlock *block = irBlockCache->GetBlock(block_num);
-	BeginWrite(std::min(GetSpaceLeft(), (size_t)block->GetNumIRInstructions() * 32));
+	// An accurate dot product can flush several registers around its call.
+	size_t sizeEstimate = 0;
+	for (int i = 0; i < count; ++i) {
+		switch (instructions[i].op) {
+		case IROp::Vec4VfpuDot:
+		case IROp::Vec4VfpuMultiDot:
+		case IROp::Vec4VfpuCross:
+		// The jump to a register looks up the block itself.
+		case IROp::ExitToReg:
+			sizeEstimate += 96;
+			break;
+		// The range check and the call-out for hardware registers.
+		case IROp::LoadKernel8:
+		case IROp::LoadKernel8Ext:
+		case IROp::LoadKernel16:
+		case IROp::LoadKernel16Ext:
+		case IROp::LoadKernel32:
+		case IROp::StoreKernel8:
+		case IROp::StoreKernel16:
+		case IROp::StoreKernel32:
+			sizeEstimate += 64;
+			break;
+		default:
+			sizeEstimate += 32;
+			break;
+		}
+	}
+	BeginWrite(std::min(GetSpaceLeft(), sizeEstimate));
 
-	u32 startPC = block->GetOriginalStart();
 	bool wroteCheckedOffset = false;
 	if (jo.enableBlocklink && !jo.useBackJump) {
 		SetBlockCheckedOffset(block_num, (int)GetOffset(GetCodePointer()));
@@ -90,21 +184,30 @@ bool Arm64JitBackend::CompileBlock(IRBlockCache *irBlockCache, int block_num) {
 
 	// Don't worry, the codespace isn't large enough to overflow offsets.
 	const u8 *blockStart = GetCodePointer();
-	block->SetNativeOffset((int)GetOffset(blockStart));
+	SetBlockEntry(block_num, startPC, (int)GetOffset(blockStart));
 	compilingBlockNum_ = block_num;
 	lastConstPC_ = 0;
 
-	regs_.Start(irBlockCache, block_num);
+	regs_.Start(startPC, instructions, count);
 
-	std::vector<const u8 *> addresses;
-	addresses.reserve(block->GetNumIRInstructions());
-	const IRInst *instructions = irBlockCache->GetBlockInstructionPtr(*block);
-	for (int i = 0; i < block->GetNumIRInstructions(); ++i) {
+	std::vector<const u8 *> &addresses = irAddresses_;
+	addresses.clear();
+	addresses.reserve(count);
+	compilingInsts_ = instructions;
+	compilingCount_ = count;
+	for (int i = 0; i < count; ++i) {
 		const IRInst &inst = instructions[i];
 		regs_.SetIRIndex(i);
+		compilingIndex_ = i;
 		addresses.push_back(GetCodePtr());
 
 		CompileIRInst(inst);
+		if (skipNextInst_) {
+			// It was compiled together with this one.
+			skipNextInst_ = false;
+			addresses.push_back(GetCodePtr());
+			i++;
+		}
 
 		if (jo.Disabled(JitDisable::REGALLOC_GPR) || jo.Disabled(JitDisable::REGALLOC_FPR))
 			regs_.FlushAll(jo.Disabled(JitDisable::REGALLOC_GPR), jo.Disabled(JitDisable::REGALLOC_FPR));
@@ -112,6 +215,7 @@ bool Arm64JitBackend::CompileBlock(IRBlockCache *irBlockCache, int block_num) {
 		// Safety check, in case we get a bunch of really large jit ops without a lot of branching.
 		if (GetSpaceLeft() < 0x800) {
 			compilingBlockNum_ = -1;
+			EndWrite();
 			return false;
 		}
 	}
@@ -123,7 +227,7 @@ bool Arm64JitBackend::CompileBlock(IRBlockCache *irBlockCache, int block_num) {
 		B(hooks_.crashHandler);
 	}
 
-	int len = (int)GetOffset(GetCodePointer()) - block->GetNativeOffset();
+	int len = (int)GetOffset(GetCodePointer()) - GetBlockEntry(block_num);
 	if (len < MIN_BLOCK_NORMAL_LEN) {
 		// We need at least 10 bytes to invalidate blocks with.
 		ReserveCodeSpace(MIN_BLOCK_NORMAL_LEN - len);
@@ -151,6 +255,8 @@ bool Arm64JitBackend::CompileBlock(IRBlockCache *irBlockCache, int block_num) {
 		B(outerLoopPCInSCRATCH1_);
 	}
 
+	RecordIRAddresses(block_num, addresses);
+
 	if (logBlocks_ > 0) {
 		--logBlocks_;
 
@@ -159,7 +265,6 @@ bool Arm64JitBackend::CompileBlock(IRBlockCache *irBlockCache, int block_num) {
 			addressesLookup[addresses[i]] = i;
 
 		INFO_LOG(Log::JIT, "=============== ARM64 (%08x, %d bytes) ===============", startPC, len);
-		const IRInst *instructions = irBlockCache->GetBlockInstructionPtr(*block);
 		for (const u8 *p = blockStart; p < GetCodePointer(); ) {
 			auto it = addressesLookup.find(p);
 			if (it != addressesLookup.end()) {
@@ -181,14 +286,32 @@ bool Arm64JitBackend::CompileBlock(IRBlockCache *irBlockCache, int block_num) {
 	}
 
 	EndWrite();
-	FlushIcache();
+	// Flushed with the links, after FinalizeBlock.
+	const u8 *flushStart, *flushEnd;
+	TakeIcacheFlushRange(&flushStart, &flushEnd);
+	AddPendingIcacheFlush(flushStart, flushEnd);
 	compilingBlockNum_ = -1;
 
 	return true;
 }
 
+void Arm64JitBackend::AddPendingIcacheFlush(const u8 *start, const u8 *end) {
+	if (numPendingFlushes_ == MAX_PENDING_ICACHE_FLUSHES)
+		FlushPendingIcache();
+	pendingFlushStarts_[numPendingFlushes_] = start;
+	pendingFlushEnds_[numPendingFlushes_] = end;
+	numPendingFlushes_++;
+}
+
+void Arm64JitBackend::FlushPendingIcache() {
+	if (numPendingFlushes_ == 0)
+		return;
+	FlushIcacheSections(pendingFlushStarts_, pendingFlushEnds_, numPendingFlushes_);
+	numPendingFlushes_ = 0;
+}
+
 void Arm64JitBackend::WriteConstExit(uint32_t pc) {
-	int block_num = blocks_.GetBlockNumberFromStartAddress(pc);
+	int block_num = FindBlockByStart(pc);
 	const IRNativeBlock *nativeBlock = GetNativeBlock(block_num);
 
 	int exitStart = (int)GetOffset(GetCodePointer());
@@ -227,7 +350,8 @@ void Arm64JitBackend::OverwriteExit(int srcOffset, int len, int block_num) {
 		_dbg_assert_(bytesWritten <= MIN_BLOCK_EXIT_LEN);
 		if (bytesWritten < len)
 			emitter.ReserveCodeSpace(len - bytesWritten);
-		emitter.FlushIcache();
+		// Only called from FinalizeBlock, which flushes.
+		AddPendingIcacheFlush(GetBasePtr() + srcOffset, GetBasePtr() + srcOffset + len);
 
 		if (PlatformIsWXExclusive()) {
 			ProtectMemoryPages(writable, 16, MEM_PROT_READ | MEM_PROT_EXEC);
@@ -244,6 +368,7 @@ void Arm64JitBackend::CompIR_Generic(IRInst inst) {
 	SaveStaticRegisters();
 	WriteDebugProfilerStatus(IRProfilerStatus::IR_INTERPRET);
 	MOVI2R(X0, value);
+	MOVP2R(X1, mips_);
 	QuickCallFunction(SCRATCH2_64, &DoIRInst);
 	WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
 	LoadStaticRegisters();
@@ -276,7 +401,8 @@ void Arm64JitBackend::CompIR_Interpret(IRInst inst) {
 		MOVP2R(X0, MIPSGetName(op));
 		QuickCallFunction(SCRATCH2_64, &NotifyMIPSInterpret);
 	}
-	MOVI2R(X0, inst.constant);
+	MOVI2R(W0, inst.constant);
+	MOVP2R(X1, mips_);
 	QuickCallFunction(SCRATCH2_64, &MIPSInterpretTrampoline);
 	WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
 	LoadStaticRegisters();
@@ -310,7 +436,7 @@ bool Arm64JitBackend::DescribeCodePtr(const u8 *ptr, std::string &name) const {
 	} else if (ptr >= convertS0ToSCRATCH1_[0] && ptr <= convertS0ToSCRATCH1_[7]) {
 		name = "convertS0ToSCRATCH1";
 	} else if (ptr >= GetBasePtr() && ptr < GetBasePtr() + jitStartOffset_) {
-		name = "fixedCode";
+		name = DescribeFixedCode(ptr);
 	} else {
 		return IRNativeBackend::DescribeCodePtr(ptr, name);
 	}
@@ -318,18 +444,20 @@ bool Arm64JitBackend::DescribeCodePtr(const u8 *ptr, std::string &name) const {
 }
 
 void Arm64JitBackend::ClearAllBlocks() {
-	ClearCodeSpace(jitStartOffset_);
-	FlushIcacheSection(region + jitStartOffset_, region + region_size - jitStartOffset_);
+	const size_t end = ClearCodeSpace(jitStartOffset_);
+	// Whatever was pending is in there.
+	numPendingFlushes_ = 0;
+	FlushIcacheSection(region + jitStartOffset_, region + end);
 	EraseAllLinks(-1);
 }
 
-void Arm64JitBackend::InvalidateBlock(IRBlockCache *irBlockCache, int block_num) {
-	IRBlock *block = irBlockCache->GetBlock(block_num);
-	int offset = block->GetNativeOffset();
+void Arm64JitBackend::InvalidateBlock(int block_num) {
+	const IRNativeBlock *nativeBlock = GetNativeBlock(block_num);
+	int offset = nativeBlock->entryOffset;
 	u8 *writable = GetWritablePtrFromCodePtr(GetBasePtr()) + offset;
 
 	// Overwrite the block with a jump to compile it again.
-	u32 pc = block->GetOriginalStart();
+	u32 pc = nativeBlock->startPC;
 	if (pc != 0) {
 		// Hopefully we always have at least 16 bytes, which should be all we need.
 		if (PlatformIsWXExclusive()) {
@@ -375,7 +503,7 @@ void Arm64JitBackend::MovToPC(ARM64Reg r) {
 void Arm64JitBackend::WriteDebugPC(uint32_t pc) {
 	if (hooks_.profilerPC) {
 		int offset = (int)((const u8 *)hooks_.profilerPC - GetBasePtr());
-		MOVI2R(SCRATCH2, MIPS_EMUHACK_OPCODE + offset);
+		MOVI2R(SCRATCH2, offset);
 		MOVI2R(SCRATCH1, pc);
 		STR(SCRATCH1, JITBASEREG, SCRATCH2);
 	}
@@ -384,7 +512,7 @@ void Arm64JitBackend::WriteDebugPC(uint32_t pc) {
 void Arm64JitBackend::WriteDebugPC(ARM64Reg r) {
 	if (hooks_.profilerPC) {
 		int offset = (int)((const u8 *)hooks_.profilerPC - GetBasePtr());
-		MOVI2R(SCRATCH2, MIPS_EMUHACK_OPCODE + offset);
+		MOVI2R(SCRATCH2, offset);
 		STR(r, JITBASEREG, SCRATCH2);
 	}
 }
@@ -392,7 +520,7 @@ void Arm64JitBackend::WriteDebugPC(ARM64Reg r) {
 void Arm64JitBackend::WriteDebugProfilerStatus(IRProfilerStatus status) {
 	if (hooks_.profilerPC) {
 		int offset = (int)((const u8 *)hooks_.profilerStatus - GetBasePtr());
-		MOVI2R(SCRATCH2, MIPS_EMUHACK_OPCODE + offset);
+		MOVI2R(SCRATCH2, offset);
 		MOVI2R(SCRATCH1, (int)status);
 		STR(SCRATCH1, JITBASEREG, SCRATCH2);
 	}

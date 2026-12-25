@@ -9,9 +9,11 @@
 #include <vector>
 #include <utility>
 #include <functional>
+#include <unordered_map>
 
 #include "Common/Common.h"
 #include "Common/Log.h"
+#include "Common/File/Path.h"
 #include "Common/GPU/MiscTypes.h"
 #include "Common/GPU/Vulkan/VulkanLoader.h"
 #include "Common/GPU/Vulkan/VulkanDebug.h"
@@ -183,6 +185,8 @@ public:
 		int app_ver;
 		VulkanInitFlags flags;
 		std::string customDriver;
+		// Required on top of our own, by OpenXR for example.
+		std::vector<std::string> extraInstanceExtensions;
 	};
 
 	VkResult CreateInstance(const CreateInfo &info);
@@ -234,6 +238,8 @@ public:
 	// The extents will be automatically determined.
 	VkResult InitSurface(WindowSystem winsys, void *data1, void *data2);
 	VkResult ReinitSurface();
+	// Creates a surface for a window, like InitSurface does for the main one. For additional swapchains.
+	VkResult CreateSurface(WindowSystem winsys, void *data1, void *data2, VkSurfaceKHR *surface);
 
 	// If the present mode is not available, will fall back to the first available (which is almost always FIFO).
 	bool InitSwapchain(VkPresentModeKHR desiredPresentMode);
@@ -250,6 +256,17 @@ public:
 	// Utility functions for shorter code
 	VkFence CreateFence(bool presignalled);
 	bool CreateShaderModule(const std::vector<uint32_t> &spirv, VkShaderModule *shaderModule, const char *tag);
+
+	// Hold the result while creating shader modules and pipelines. It only locks with Bugs::PVR_SHADER_COMPILE_RACE.
+	std::unique_lock<std::mutex> LockShaderCompile() {
+		return serializeShaderCompiles_ ? std::unique_lock<std::mutex>(shaderCompileMutex_) : std::unique_lock<std::mutex>();
+	}
+	bool SerializeShaderCompiles() const {
+		return serializeShaderCompiles_;
+	}
+	void SetSerializeShaderCompiles(bool serialize) {
+		serializeShaderCompiles_ = serialize;
+	}
 
 	void BeginFrame(VkCommandBuffer firstCommandBuffer);
 	void EndFrame();
@@ -305,6 +322,7 @@ public:
 		VkPhysicalDevicePushDescriptorPropertiesKHR pushDescriptorProperties;
 		VkPhysicalDeviceExternalMemoryHostPropertiesEXT externalMemoryHostProperties;
 		VkPhysicalDeviceDepthStencilResolveProperties depthStencilResolve;
+		VkDriverId driverID;  // 0 when the device is below Vulkan 1.2.
 	};
 
 	struct AllPhysicalDeviceFeatures {
@@ -315,6 +333,7 @@ public:
 		VkPhysicalDeviceProvokingVertexFeaturesEXT provokingVertex;
 		VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR presentModeFifoProps;
 		VkPhysicalDeviceScalarBlockLayoutFeatures scalarBlockLayout;
+		VkPhysicalDevicePortabilitySubsetFeaturesKHR portabilitySubset;
 	};
 
 	const PhysicalDeviceProps &GetPhysicalDeviceProperties(int i = -1) const {
@@ -400,6 +419,10 @@ public:
 	VkSwapchainKHR GetSwapchain() const { return swapchain_; }
 	VkFormat GetSwapchainFormat() const { return presentation_ ? presentation_->GetFormat() : swapchainFormat_; }
 	bool IsSwapchainInited() const { return swapchainInited_; }
+	// True when we chose a pre-transform that doesn't match the surface's current one (we refuse 270
+	// degrees, see InitSwapchain). The driver then reports VK_SUBOPTIMAL_KHR on every present, which
+	// is not a reason to recreate the swapchain - we'd just get the same answer again, forever.
+	bool SwapchainTransformMismatch() const { return swapchainTransformMismatch_; }
 
 	// Opt-in replacement for the real-swapchain path above (see VulkanPresentation.h for why a host
 	// application might want this). Null (the default) means "use the real swapchain".
@@ -419,6 +442,8 @@ public:
 
 	int GetBackbufferWidth() { return (int)(presentation_ ? presentation_->GetExtent().width : swapChainExtent_.width); }
 	int GetBackbufferHeight() { return (int)(presentation_ ? presentation_->GetExtent().height : swapChainExtent_.height); }
+	// More than one means a multiview (stereo) backbuffer pass.
+	int GetBackbufferLayers() const { return presentation_ ? (int)presentation_->GetImageLayers() : 1; }
 
 	void SetProfilerEnabledPtr(bool *enabled) {
 		for (auto &frame : frame_) {
@@ -515,6 +540,7 @@ private:
 	// that we really don't want in everything that uses VulkanContext.
 	void *winsysData1_ = nullptr;
 	void *winsysData2_ = nullptr;
+	// The window's current size in pixels, from the platform. Optional.
 	std::function<VkExtent2D()> cbGetDrawSize_;
 
 	VkInstance instance_ = VK_NULL_HANDLE;
@@ -528,6 +554,9 @@ private:
 	// than created by us - in that case DestroyInstance()/DestroyDevice() must not actually destroy them.
 	bool ownsInstance_ = true;
 	bool ownsDevice_ = true;
+
+	bool serializeShaderCompiles_ = false;
+	std::mutex shaderCompileMutex_;
 
 	std::string init_error_;
 	std::vector<const char *> instance_layer_names_;
@@ -584,6 +613,7 @@ private:
 
 	uint32_t queue_count = 0;
 	bool swapchainInited_ = false;
+	bool swapchainTransformMismatch_ = false;
 
 	PhysicalDeviceFeatures deviceFeatures_;
 
@@ -613,7 +643,57 @@ enum class GLSLVariant {
 	GLES300,
 };
 
-bool GLSLtoSPV(const VkShaderStageFlagBits shader_type, const char *sourceCode, GLSLVariant variant, std::vector<uint32_t> &spirv, std::string *errorMessage);
+// Compiled SPIR-V, keyed on the GLSL source, stage and variant, so that a shader compiled in an earlier
+// run doesn't have to go through glslang again. Thread safe.
+class SPIRVCache {
+public:
+	bool Lookup(VkShaderStageFlagBits stage, GLSLVariant variant, const char *source, std::vector<uint32_t> *spirv);
+	void Insert(VkShaderStageFlagBits stage, GLSLVariant variant, const char *source, const std::vector<uint32_t> &spirv);
+	void Clear();
+
+	// For a cache stored inside another file. Read replaces the contents; Write can skip entries that
+	// haven't been looked up or inserted since, so that ones nothing uses anymore age out.
+	bool Read(FILE *f);
+	bool Write(FILE *f, bool onlyUsed);
+
+	// For a cache with a file of its own, loaded on the first lookup. If it has grown to maxEntries,
+	// it's flushed on load and starts over.
+	void SetPath(const Path &path, int maxEntries);
+	void SaveIfDirty();
+
+private:
+	// The source length along with the hash makes a collision, which would hand a shader the wrong
+	// SPIR-V, far less likely than a 32-bit hash alone.
+	struct Key {
+		uint32_t hash;
+		uint32_t length;
+		bool operator==(const Key &other) const { return hash == other.hash && length == other.length; }
+	};
+	struct KeyHash {
+		size_t operator()(const Key &key) const { return key.hash; }
+	};
+	struct Entry {
+		std::vector<uint32_t> spirv;
+		bool used = false;
+	};
+	static Key MakeKey(VkShaderStageFlagBits stage, GLSLVariant variant, const char *source);
+	bool ReadLocked(FILE *f);
+	void LoadIfNeededLocked();
+
+	std::mutex mutex_;
+	std::unordered_map<Key, Entry, KeyHash> entries_;
+	Path path_;
+	int maxEntries_ = 0;
+	bool loaded_ = false;
+	bool dirty_ = false;
+};
+
+// For thin3d's and other fixed shaders. Game shaders use a cache of their own, stored with the rest of
+// the game's shader cache.
+extern SPIRVCache g_spirvCache;
+
+// With a cache, a shader found there skips glslang, and a newly compiled one is added to it.
+bool GLSLtoSPV(const VkShaderStageFlagBits shader_type, const char *sourceCode, GLSLVariant variant, std::vector<uint32_t> &spirv, std::string *errorMessage, SPIRVCache *cache = nullptr);
 
 const char *VulkanColorSpaceToString(VkColorSpaceKHR colorSpace);
 const char *VulkanFormatToString(VkFormat format);

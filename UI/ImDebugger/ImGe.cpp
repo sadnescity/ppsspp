@@ -96,9 +96,14 @@ void DrawFramebuffersWindow(ImConfig &cfg, FramebufferManagerCommon *framebuffer
 		ImGui::SliderFloat("Scale", &cfg.fbViewerZoom, 0.5f, 16.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
 
 		// Now, draw the image of the selected framebuffer.
+		// Null without buffered rendering, or if creating it failed.
 		Draw::Framebuffer *fb = vfbs[cfg.selectedFramebuffer]->fbo;
-		ImTextureID texId = ImGui_ImplThin3d_AddFBAsTextureTemp(fb, Draw::Aspect::COLOR_BIT, ImGuiPipeline::TexturedOpaque);
-		ImGui::Image(texId, ImVec2(fb->Width() * cfg.fbViewerZoom, fb->Height() * cfg.fbViewerZoom));
+		if (fb) {
+			ImTextureID texId = ImGui_ImplThin3d_AddFBAsTextureTemp(fb, Draw::Aspect::COLOR_BIT, ImGuiPipeline::TexturedOpaque);
+			ImGui::Image(texId, ImVec2(fb->Width() * cfg.fbViewerZoom, fb->Height() * cfg.fbViewerZoom));
+		} else {
+			ImGui::TextUnformatted("(no framebuffer object)");
+		}
 	}
 
 	ImGui::End();
@@ -243,9 +248,9 @@ void DrawTexturesWindow(ImConfig &cfg, TextureCacheCommon *textureCache) {
 				replacementStateCounts[(int)ReplacementState::ACTIVE],
 				replacementStateCounts[(int)ReplacementState::CANCEL_INIT]);
 		}
-		if (textureCache->Videos().size()) {
+		if (gpu->Videos().size()) {
 			if (ImGui::CollapsingHeader("Tracked video playback memory")) {
-				for (auto &video : textureCache->Videos()) {
+				for (auto &video : gpu->Videos()) {
 					ImGui::Text("%08x: %d flips, size = %d", video.addr, video.flips, video.size);
 				}
 			}
@@ -486,17 +491,15 @@ void ImGePixelViewer::UpdateTexture(Draw::DrawContext *draw) {
 		texture_->Release();
 		texture_ = nullptr;
 	}
-	if (!Memory::IsValid4AlignedAddress(addr) || width == 0 || height == 0 || stride > 1024 || stride == 0) {
+	// The size can be typed in, so it needs a limit too.
+	if (!Memory::IsValid4AlignedAddress(addr) || width == 0 || height == 0 || width > 1024 || height > 1024 || stride > 1024 || stride == 0) {
 		// TODO: Show a warning triangle or something.
 		return;
 	}
 
 	int bpp = BufferFormatBytesPerPixel(format);
 
-	int srcBytes = width * stride * bpp;
-	if (stride > width) {
-		srcBytes -= stride - width;
-	}
+	const int srcBytes = ((height - 1) * stride + width) * bpp;
 	if (Memory::ClampValidSizeAt(addr, srcBytes) != srcBytes) {
 		// TODO: Show a message that the address is out of bounds.
 		return;
@@ -602,7 +605,8 @@ ImGeReadbackViewer::~ImGeReadbackViewer() {
 }
 
 VirtualFramebuffer *ImGeReadbackViewer::GetVFB(FramebufferManagerCommon *fbMan) const {
-	return fbMan->GetExactVFB(gstate.getFrameBufAddress(), gstate.FrameBufStride(), gstate.FrameBufFormat());
+	// fbMan is null with the software renderer.
+	return fbMan ? fbMan->GetExactVFB(gstate.getFrameBufAddress(), gstate.FrameBufStride(), gstate.FrameBufFormat()) : nullptr;
 }
 
 void ImGeReadbackViewer::DeviceLost() {
@@ -959,11 +963,11 @@ static void DrawPreviewPrimitive(ImDrawList *drawList, ImVec2 p0, GECommand cmd,
 	case GE_PRIM_TRIANGLES:
 	{
 		for (int i = 0; i < count - 2; i += 3) {
-			const int index0 = indices.empty() ? (i + 0) : indices[indexOffset + i + 0];
-			const int index1 = indices.empty() ? (i + 1) : indices[indexOffset + i + 1];
-			const int index2 = indices.empty() ? (i + 2) : indices[indexOffset + i + 2];
+			const int index0 = indices.empty() ? (i + 0) : ((int)indices[i + 0] - indexOffset);
+			const int index1 = indices.empty() ? (i + 1) : ((int)indices[i + 1] - indexOffset);
+			const int index2 = indices.empty() ? (i + 2) : ((int)indices[i + 2] - indexOffset);
 
-			if (index0 >= (int)verts.size() || index1 >= (int)verts.size() || index2 >= (int)verts.size()) {
+			if ((size_t)index0 >= verts.size() || (size_t)index1 >= verts.size() || (size_t)index2 >= verts.size()) {
 				continue;
 			}
 			const GPUDebugVertex &v1 = verts[index0];
@@ -978,10 +982,10 @@ static void DrawPreviewPrimitive(ImDrawList *drawList, ImVec2 p0, GECommand cmd,
 	}
 	case GE_PRIM_RECTANGLES:
 	{
-		for (int i = 0; i < count - 2; i += 3) {
-			const int indexTL = indices.empty() ? (i + 0) : indices[indexOffset + i + 0];
-			const int indexBR = indices.empty() ? (i + 1) : indices[indexOffset + i + 1];
-			if (indexTL >= (int)verts.size() || indexBR >= (int)verts.size()) {
+		for (int i = 0; i < count - 1; i += 2) {
+			const int indexTL = indices.empty() ? (i + 0) : ((int)indices[i + 0] - indexOffset);
+			const int indexBR = indices.empty() ? (i + 1) : ((int)indices[i + 1] - indexOffset);
+			if ((size_t)indexTL >= verts.size() || (size_t)indexBR >= verts.size()) {
 				continue;
 			}
 
@@ -996,11 +1000,11 @@ static void DrawPreviewPrimitive(ImDrawList *drawList, ImVec2 p0, GECommand cmd,
 	case GE_PRIM_TRIANGLE_FAN:
 	{
 		for (int i = 0; i < count - 2; i++) {
-			const int index0 = indices.empty() ? 0 : indices[indexOffset + 0];
-			const int index1 = indices.empty() ? (i + 1) : indices[indexOffset + i + 1];
-			const int index2 = indices.empty() ? (i + 2) : indices[indexOffset + i + 2];
+			const int index0 = indices.empty() ? 0 : ((int)indices[0] - indexOffset);
+			const int index1 = indices.empty() ? (i + 1) : ((int)indices[i + 1] - indexOffset);
+			const int index2 = indices.empty() ? (i + 2) : ((int)indices[i + 2] - indexOffset);
 
-			if (index0 >= (int)verts.size() || index1 >= (int)verts.size() || index2 >= (int)verts.size()) {
+			if ((size_t)index0 >= verts.size() || (size_t)index1 >= verts.size() || (size_t)index2 >= verts.size()) {
 				continue;
 			}
 
@@ -1021,10 +1025,10 @@ static void DrawPreviewPrimitive(ImDrawList *drawList, ImVec2 p0, GECommand cmd,
 			int i0 = i;
 			int i1 = i + t;
 			int i2 = i + (t ^ 3);
-			const int index0 = indices.empty() ? i0 : indices[indexOffset + i0];
-			const int index1 = indices.empty() ? i1 : indices[indexOffset + i1];
-			const int index2 = indices.empty() ? i2 : indices[indexOffset + i2];
-			if (index0 >= (int)verts.size() || index1 >= (int)verts.size() || index2 >= (int)verts.size()) {
+			const int index0 = indices.empty() ? i0 : ((int)indices[i0] - indexOffset);
+			const int index1 = indices.empty() ? i1 : ((int)indices[i1] - indexOffset);
+			const int index2 = indices.empty() ? i2 : ((int)indices[i2] - indexOffset);
+			if ((size_t)index0 >= verts.size() || (size_t)index1 >= verts.size() || (size_t)index2 >= verts.size()) {
 				continue;
 			}
 			const GPUDebugVertex &v1 = verts[index0];
@@ -1041,9 +1045,9 @@ static void DrawPreviewPrimitive(ImDrawList *drawList, ImVec2 p0, GECommand cmd,
 	case GE_PRIM_LINES:
 	{
 		for (int i = 0; i < count - 1; i += 2) {
-			const int index0 = indices.empty() ? (i + 0) : indices[indexOffset + i + 0];
-			const int index1 = indices.empty() ? (i + 1) : indices[indexOffset + i + 1];
-			if (index0 >= (int)verts.size() || index1 >= (int)verts.size()) {
+			const int index0 = indices.empty() ? (i + 0) : ((int)indices[i + 0] - indexOffset);
+			const int index1 = indices.empty() ? (i + 1) : ((int)indices[i + 1] - indexOffset);
+			if ((size_t)index0 >= verts.size() || (size_t)index1 >= verts.size()) {
 				continue;
 			}
 			const GPUDebugVertex &v1 = verts[index0];
@@ -1056,10 +1060,10 @@ static void DrawPreviewPrimitive(ImDrawList *drawList, ImVec2 p0, GECommand cmd,
 	}
 	case GE_PRIM_LINE_STRIP:
 	{
-		for (int i = 0; i < count - 2; i++) {
-			const int index0 = indices.empty() ? (i + 0) : indices[indexOffset + i + 0];
-			const int index1 = indices.empty() ? (i + 1) : indices[indexOffset + i + 1];
-			if (index0 >= (int)verts.size() || index1 >= (int)verts.size()) {
+		for (int i = 0; i < count - 1; i++) {
+			const int index0 = indices.empty() ? (i + 0) : ((int)indices[i + 0] - indexOffset);
+			const int index1 = indices.empty() ? (i + 1) : ((int)indices[i + 1] - indexOffset);
+			if ((size_t)index0 >= verts.size() || (size_t)index1 >= verts.size()) {
 				continue;
 			}
 			const GPUDebugVertex &v1 = verts[index0];
@@ -1428,7 +1432,7 @@ void ImGeDebuggerWindow::Draw(ImConfig &cfg, ImControl &control, GPUCommon *gpuD
 			if (gstate.isModeClear()) {
 				ImGui::Text("(clear mode - texturing not used)");
 			} else if (!gstate.isTextureMapEnabled()) {
-				ImGui::Text("(texturing not enabled");
+				ImGui::Text("(texturing not enabled)");
 			} else if (TextureCacheCommon *texcache = gpuDebug->GetTextureCacheCommon()) {  // We don't bother with the texture if previewCmd is BOUNDING_BOX - no texturing happens there.
 				TextureApplyResult result = texcache->ApplyTexture(false);
 				if (TexCacheEntry *tex = result.texCacheEntry) {

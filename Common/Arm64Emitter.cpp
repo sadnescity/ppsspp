@@ -4,6 +4,7 @@
 
 #include "ppsspp_config.h"
 
+#include <algorithm>
 #include <limits>
 #include <vector>
 #include <cmath>
@@ -25,6 +26,133 @@
 
 namespace Arm64Gen
 {
+
+// Unwind codes, see "ARM64 exception handling" in Microsoft's documentation.
+void Arm64UnwindInfo::Begin(const u8 *start) {
+	start_ = start;
+	end_ = nullptr;
+	last_ = start;
+	codes_.clear();
+	epilogs_.clear();
+	phantom_ = false;
+}
+
+void Arm64UnwindInfo::Add(const u8 *after, std::initializer_list<u8> bytes) {
+	// Each code stands for exactly one prologue instruction, from the function's start.
+	_assert_msg_(after == last_ + 4, "Unwind code doesn't match one instruction");
+	last_ = after;
+	codes_.push_back(std::vector<u8>(bytes));
+}
+
+void Arm64UnwindInfo::SaveFpLrX(const u8 *after, int size) {
+	_assert_(size >= 8 && size <= 512 && (size & 7) == 0);
+	Add(after, { (u8)(0x80 | (size / 8 - 1)) });
+}
+
+void Arm64UnwindInfo::SaveFpLr(const u8 *after, int offset) {
+	_assert_(offset >= 0 && offset <= 504 && (offset & 7) == 0);
+	Add(after, { (u8)(0x40 | (offset / 8)) });
+}
+
+void Arm64UnwindInfo::SetFp(const u8 *after) {
+	Add(after, { 0xE1 });
+}
+
+void Arm64UnwindInfo::SaveRegPair(const u8 *after, ARM64Reg reg, int offset) {
+	int x = DecodeReg(reg) - 19;
+	_assert_(x >= 0 && x <= 9 && offset >= 0 && offset <= 504 && (offset & 7) == 0);
+	u16 code = 0xC800 | (x << 6) | (offset / 8);
+	Add(after, { (u8)(code >> 8), (u8)code });
+}
+
+void Arm64UnwindInfo::SaveReg(const u8 *after, ARM64Reg reg, int offset) {
+	int x = DecodeReg(reg) - 19;
+	_assert_(x >= 0 && x <= 11 && offset >= 0 && offset <= 504 && (offset & 7) == 0);
+	u16 code = 0xD000 | (x << 6) | (offset / 8);
+	Add(after, { (u8)(code >> 8), (u8)code });
+}
+
+void Arm64UnwindInfo::SaveRegX(const u8 *after, ARM64Reg reg, int size) {
+	int x = DecodeReg(reg) - 19;
+	_assert_(x >= 0 && x <= 11 && size >= 8 && size <= 256 && (size & 7) == 0);
+	u16 code = 0xD400 | (x << 5) | (size / 8 - 1);
+	Add(after, { (u8)(code >> 8), (u8)code });
+}
+
+void Arm64UnwindInfo::SaveFRegPair(const u8 *after, ARM64Reg reg, int offset) {
+	int x = DecodeReg(reg) - 8;
+	_assert_(x >= 0 && x <= 6 && offset >= 0 && offset <= 504 && (offset & 7) == 0);
+	u16 code = 0xD800 | (x << 6) | (offset / 8);
+	Add(after, { (u8)(code >> 8), (u8)code });
+}
+
+void Arm64UnwindInfo::Alloc(const u8 *after, int size) {
+	_assert_(size > 0 && (size & 15) == 0 && size < 2048 * 16);
+	if (size < 32 * 16) {
+		Add(after, { (u8)(size / 16) });
+	} else {
+		u16 code = 0xC000 | (size / 16);
+		Add(after, { (u8)(code >> 8), (u8)code });
+	}
+}
+
+void Arm64UnwindInfo::Nop(const u8 *after) {
+	Add(after, { 0xE3 });
+}
+
+void Arm64UnwindInfo::EpilogMirror(const u8 *start) {
+	epilogs_.push_back(Epilog{ (u32)((start - start_) / 4), true });
+}
+
+void Arm64UnwindInfo::EpilogRet(const u8 *ret) {
+	epilogs_.push_back(Epilog{ (u32)((ret - start_) / 4), false });
+}
+
+Arm64UnwindInfo Arm64UnwindInfo::InFrame(const u8 *start, const u8 *end) const {
+	Arm64UnwindInfo info = *this;
+	info.start_ = start;
+	info.end_ = end;
+	info.last_ = nullptr;
+	info.epilogs_.clear();
+	info.phantom_ = true;
+	return info;
+}
+
+std::vector<u8> Arm64UnwindInfo::Serialize() const {
+	std::vector<u8> codeBytes;
+	// A "phantom" prologue: end_c makes its length zero, and the codes after it describe the frame
+	// the code runs in.
+	if (phantom_)
+		codeBytes.push_back(0xE5);
+	// The codes go in reverse order, the last prologue instruction first.
+	for (auto it = codes_.rbegin(); it != codes_.rend(); ++it)
+		codeBytes.insert(codeBytes.end(), it->begin(), it->end());
+	const u32 endIndex = (u32)codeBytes.size();
+	// In an epilog, end stands for its ret.
+	codeBytes.push_back(0xE4);
+	while (codeBytes.size() & 3)
+		codeBytes.push_back(0xE4);
+
+	const size_t length = end_ - start_;
+	_assert_(length > 0 && (length & 3) == 0 && length <= MAX_FUNCTION_LENGTH);
+	const u32 codeWords = (u32)codeBytes.size() / 4;
+	_assert_(codeWords <= 31 && epilogs_.size() <= 31);
+
+	std::vector<u8> data;
+	auto push32 = [&](u32 v) {
+		for (int i = 0; i < 4; i++)
+			data.push_back((u8)(v >> (i * 8)));
+	};
+	// Function length in words, version 0, no exception data, epilog scopes listed below.
+	push32((u32)(length / 4) | ((u32)epilogs_.size() << 22) | (codeWords << 27));
+	for (const Epilog &epilog : epilogs_) {
+		// An epilog that mirrors the prologue shares its codes.
+		const u32 index = epilog.mirror ? 0 : endIndex;
+		push32(epilog.offset | (index << 22));
+	}
+	data.insert(data.end(), codeBytes.begin(), codeBytes.end());
+	return data;
+}
 
 const int kWRegSizeInBits = 32;
 const int kXRegSizeInBits = 64;
@@ -282,16 +410,6 @@ void ARM64XEmitter::SetCodePointer(const u8 *ptr, u8 *writePtr)
 	m_lastCacheFlushEnd = ptr;
 }
 
-const u8* ARM64XEmitter::GetCodePointer() const
-{
-	return m_code;
-}
-
-u8* ARM64XEmitter::GetWritableCodePtr()
-{
-	return m_writable;
-}
-
 void ARM64XEmitter::ReserveCodeSpace(u32 bytes)
 {
 	for (u32 i = 0; i < bytes/4; i++)
@@ -329,13 +447,25 @@ void ARM64XEmitter::FlushIcache()
 	m_lastCacheFlushEnd = m_code;
 }
 
-void ARM64XEmitter::FlushIcacheSection(const u8 *start, const u8 *end)
+void ARM64XEmitter::TakeIcacheFlushRange(const u8 **start, const u8 **end) {
+	*start = m_lastCacheFlushEnd;
+	*end = m_code;
+	m_lastCacheFlushEnd = m_code;
+}
+
+void ARM64XEmitter::FlushIcacheSection(const u8 *start, const u8 *end) {
+	FlushIcacheSections(&start, &end, 1);
+}
+
+void ARM64XEmitter::FlushIcacheSections(const u8 *const *starts, const u8 *const *ends, int count)
 {
 #if PPSSPP_PLATFORM(IOS) || PPSSPP_PLATFORM(MAC)
 	// Header file says this is equivalent to: sys_icache_invalidate(start, end - start);
-	sys_cache_control(kCacheFunctionPrepareForExecution, (void *)start, end - start);
+	for (int i = 0; i < count; i++)
+		sys_cache_control(kCacheFunctionPrepareForExecution, (void *)starts[i], ends[i] - starts[i]);
 #elif PPSSPP_PLATFORM(WINDOWS)
-	FlushInstructionCache(GetCurrentProcess(), start, end - start);
+	for (int i = 0; i < count; i++)
+		FlushInstructionCache(GetCurrentProcess(), starts[i], ends[i] - starts[i]);
 #elif PPSSPP_ARCH(ARM64)
 	// Code from Dolphin, contributed by the Mono project.
 
@@ -348,27 +478,37 @@ void ARM64XEmitter::FlushIcacheSection(const u8 *start, const u8 *end)
 		isize = 64;
 		dsize = 64;
 	} else {
-		u64 ctr_el0;
-		static size_t icache_line_size = 0xffff, dcache_line_size = 0xffff;
-		__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr_el0));
-		isize = 4 << ((ctr_el0 >> 0) & 0xf);
-		dsize = 4 << ((ctr_el0 >> 16) & 0xf);
-
-		// use the global minimum cache line size
-		icache_line_size = isize = icache_line_size < isize ? icache_line_size : isize;
-		dcache_line_size = dsize = dcache_line_size < dsize ? dcache_line_size : dsize;
+		// Read once: a kernel can trap the read (about 0.45 us on a Galaxy S8). That's read on one
+		// core, and a kernel that doesn't make up a safe value may have cores with smaller lines, so
+		// no more than 64 bytes (the cores we know of), which only costs a few more flushes on others.
+		static const u64 ctr_el0 = [] {
+			u64 value;
+			__asm__ volatile("mrs %0, ctr_el0" : "=r"(value));
+			return value;
+		}();
+		isize = std::min<size_t>(64, 4 << ((ctr_el0 >> 0) & 0xf));
+		dsize = std::min<size_t>(64, 4 << ((ctr_el0 >> 16) & 0xf));
 	}
 
-	u64 addr = (u64)start & ~(u64)(dsize - 1);
-	for (; addr < (u64)end; addr += dsize)
-		// use "civac" instead of "cvau", as this is the suggested workaround for
-		// Cortex-A53 errata 819472, 826319, 827319 and 824069.
-		__asm__ volatile("dc civac, %0" : : "r"(addr) : "memory");
+#ifdef __SWITCH2__
+	for (int i = 0; i < count; i++)
+		Switch2JitPublish(starts[i], ends[i]);
+#endif
+
+	for (int i = 0; i < count; i++) {
+		u64 addr = (u64)starts[i] & ~(u64)(dsize - 1);
+		for (; addr < (u64)ends[i]; addr += dsize)
+			// use "civac" instead of "cvau", as this is the suggested workaround for
+			// Cortex-A53 errata 819472, 826319, 827319 and 824069.
+			__asm__ volatile("dc civac, %0" : : "r"(addr) : "memory");
+	}
 	__asm__ volatile("dsb ish" : : : "memory");
 
-	addr = (u64)start & ~(u64)(isize - 1);
-	for (; addr < (u64)end; addr += isize)
-		__asm__ volatile("ic ivau, %0" : : "r"(addr) : "memory");
+	for (int i = 0; i < count; i++) {
+		u64 addr = (u64)starts[i] & ~(u64)(isize - 1);
+		for (; addr < (u64)ends[i]; addr += isize)
+			__asm__ volatile("ic ivau, %0" : : "r"(addr) : "memory");
+	}
 
 	__asm__ volatile("dsb ish" : : : "memory");
 	__asm__ volatile("isb" : : : "memory");
@@ -627,7 +767,8 @@ void ARM64XEmitter::EncodeData1SrcInst(u32 instenc, ARM64Reg Rd, ARM64Reg Rn)
 
 void ARM64XEmitter::EncodeData2SrcInst(u32 instenc, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm)
 {
-	bool b64Bit = Is64Bit(Rd);
+	// CRC32X/CRC32CX take a W destination and an X source, and are encoded with sf set.
+	bool b64Bit = Is64Bit(Rd) || Is64Bit(Rm);
 
 	Rd = DecodeReg(Rd);
 	Rm = DecodeReg(Rm);
@@ -718,7 +859,7 @@ void ARM64XEmitter::EncodeLoadStorePairedInst(u32 op, ARM64Reg Rt, ARM64Reg Rt2,
 
 void ARM64XEmitter::EncodeLoadStoreIndexedInst(u32 op, u32 op2, ARM64Reg Rt, ARM64Reg Rn, s32 imm)
 {
-	bool b64Bit = Is64Bit(Rt);
+	// op includes the size field, so a 64-bit Rt (LDRSB/LDRSH/LDRSW) must not change it.
 	bool bVec = IsVector(Rt);
 
 	u32 offset = imm & 0x1FF;
@@ -727,12 +868,11 @@ void ARM64XEmitter::EncodeLoadStoreIndexedInst(u32 op, u32 op2, ARM64Reg Rt, ARM
 
 	Rt = DecodeReg(Rt);
 	Rn = DecodeReg(Rn);
-	Write32((b64Bit << 30) | (op << 22) | (bVec << 26) | (offset << 12) | (op2 << 10) | (Rn << 5) | Rt);
+	Write32((op << 22) | (bVec << 26) | (offset << 12) | (op2 << 10) | (Rn << 5) | Rt);
 }
 
 void ARM64XEmitter::EncodeLoadStoreIndexedInst(u32 op, ARM64Reg Rt, ARM64Reg Rn, s32 imm, u8 size)
 {
-	bool b64Bit = Is64Bit(Rt);
 	bool bVec = IsVector(Rt);
 
 	u8 shift = 0;
@@ -753,7 +893,7 @@ void ARM64XEmitter::EncodeLoadStoreIndexedInst(u32 op, ARM64Reg Rt, ARM64Reg Rn,
 
 	Rt = DecodeReg(Rt);
 	Rn = DecodeReg(Rn);
-	Write32((b64Bit << 30) | (op << 22) | (bVec << 26) | (imm << 10) | (Rn << 5) | Rt);
+	Write32((op << 22) | (bVec << 26) | (imm << 10) | (Rn << 5) | Rt);
 }
 
 void ARM64XEmitter::EncodeMOVWideInst(u32 op, ARM64Reg Rd, u32 imm, ShiftAmount pos)
@@ -1189,7 +1329,7 @@ void ARM64XEmitter::HINT(SystemHint op)
 }
 void ARM64XEmitter::CLREX()
 {
-	EncodeSystemInst(0, 3, 3, 0, 2, WSP);
+	EncodeSystemInst(0, 3, 3, 15, 2, WSP);
 }
 void ARM64XEmitter::DSB(BarrierType type)
 {
@@ -1631,7 +1771,7 @@ void ARM64XEmitter::EXTR(ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm, u32 shift) {
 	Rd = DecodeReg(Rd);
 	Rn = DecodeReg(Rn);
 	Rm = DecodeReg(Rm);
-	Write32((sf << 31) | (0x27 << 23) | (N << 22) | (Rm << 16) | (shift << 10) | (Rm << 5) | Rd);
+	Write32((sf << 31) | (0x27 << 23) | (N << 22) | (Rm << 16) | (shift << 10) | (Rn << 5) | Rd);
 }
 void ARM64XEmitter::SXTB(ARM64Reg Rd, ARM64Reg Rn)
 {
@@ -1676,7 +1816,8 @@ void ARM64XEmitter::LDP(IndexType type, ARM64Reg Rt, ARM64Reg Rt2, ARM64Reg Rn, 
 }
 void ARM64XEmitter::LDPSW(IndexType type, ARM64Reg Rt, ARM64Reg Rt2, ARM64Reg Rn, s32 imm)
 {
-	EncodeLoadStorePair(1, 1, type, Rt, Rt2, Rn, imm);
+	// The pair is scaled and encoded as 32-bit words, though the destinations are X registers.
+	EncodeLoadStorePair(1, 1, type, DecodeReg(Rt), DecodeReg(Rt2), Rn, imm);
 }
 void ARM64XEmitter::STP(IndexType type, ARM64Reg Rt, ARM64Reg Rt2, ARM64Reg Rn, s32 imm)
 {
@@ -1939,7 +2080,7 @@ void ARM64XEmitter::LDUR(ARM64Reg Rt, ARM64Reg Rn, s32 imm)
 }
 void ARM64XEmitter::LDURSW(ARM64Reg Rt, ARM64Reg Rn, s32 imm)
 {
-	_assert_msg_(!Is64Bit(Rt), "%s must have a 64bit destination register!", __FUNCTION__);
+	_assert_msg_(Is64Bit(Rt), "%s must have a 64bit destination register!", __FUNCTION__);
 	EncodeLoadStoreUnscaled(2, 2, Rt, Rn, imm);
 }
 
@@ -2274,7 +2415,7 @@ void ARM64FloatEmitter::FCVTZS(ARM64Reg Rd, ARM64Reg Rn, int scale) {
 		Rd = DecodeReg(Rd);
 		Rn = DecodeReg(Rn);
 
-		Write32((sf << 31) | (0 << 29) | (0x1E << 24) | (type << 22) | (rmode << 19) | (opcode << 16) | (scale << 10) | (Rn << 5) | Rd);
+		Write32((sf << 31) | (0 << 29) | (0x1E << 24) | (type << 22) | (rmode << 19) | (opcode << 16) | ((64 - scale) << 10) | (Rn << 5) | Rd);
 
 	}
 }
@@ -2295,7 +2436,7 @@ void ARM64FloatEmitter::FCVTZU(ARM64Reg Rd, ARM64Reg Rn, int scale) {
 		Rd = DecodeReg(Rd);
 		Rn = DecodeReg(Rn);
 
-		Write32((sf << 31) | (0 << 29) | (0x1E << 24) | (type << 22) | (rmode << 19) | (opcode << 16) | (scale << 10) | (Rn << 5) | Rd);
+		Write32((sf << 31) | (0 << 29) | (0x1E << 24) | (type << 22) | (rmode << 19) | (opcode << 16) | ((64 - scale) << 10) | (Rn << 5) | Rd);
 	}
 }
 
@@ -2748,19 +2889,19 @@ void ARM64FloatEmitter::LD1(u8 size, ARM64Reg Rt, u8 index, ARM64Reg Rn, ARM64Re
 
 void ARM64FloatEmitter::LD1R(u8 size, ARM64Reg Rt, ARM64Reg Rn)
 {
-	EmitLoadStoreSingleStructure(1, 0, 6, 0, size >> 4, Rt, Rn);
+	EmitLoadStoreSingleStructure(1, 0, 6, 0, EncodeSize(size), Rt, Rn);
 }
 void ARM64FloatEmitter::LD2R(u8 size, ARM64Reg Rt, ARM64Reg Rn)
 {
-	EmitLoadStoreSingleStructure(1, 1, 6, 0, size >> 4, Rt, Rn);
+	EmitLoadStoreSingleStructure(1, 1, 6, 0, EncodeSize(size), Rt, Rn);
 }
 void ARM64FloatEmitter::LD1R(u8 size, ARM64Reg Rt, ARM64Reg Rn, ARM64Reg Rm)
 {
-	EmitLoadStoreSingleStructure(1, 0, 6, 0, size >> 4, Rt, Rn, Rm);
+	EmitLoadStoreSingleStructure(1, 0, 6, 0, EncodeSize(size), Rt, Rn, Rm);
 }
 void ARM64FloatEmitter::LD2R(u8 size, ARM64Reg Rt, ARM64Reg Rn, ARM64Reg Rm)
 {
-	EmitLoadStoreSingleStructure(1, 1, 6, 0, size >> 4, Rt, Rn, Rm);
+	EmitLoadStoreSingleStructure(1, 1, 6, 0, EncodeSize(size), Rt, Rn, Rm);
 }
 
 void ARM64FloatEmitter::ST1(u8 size, ARM64Reg Rt, u8 index, ARM64Reg Rn)
@@ -2883,6 +3024,10 @@ void ARM64FloatEmitter::LD1(u8 size, u8 count, ARM64Reg Rt, ARM64Reg Rn)
 	else if (count == 4)
 		opcode = 2;
 	EmitLoadStoreMultipleStructure(size, 1, opcode, Rt, Rn);
+}
+void ARM64FloatEmitter::LD4(u8 size, ARM64Reg Rt, ARM64Reg Rn)
+{
+	EmitLoadStoreMultipleStructure(size, 1, 0, Rt, Rn);
 }
 void ARM64FloatEmitter::LD1(u8 size, u8 count, IndexType type, ARM64Reg Rt, ARM64Reg Rn, ARM64Reg Rm)
 {
@@ -3079,6 +3224,10 @@ void ARM64FloatEmitter::AND(ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm)
 {
 	EmitThreeSame(0, 0, 3, Rd, Rn, Rm);
 }
+void ARM64FloatEmitter::BIC(ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm)
+{
+	EmitThreeSame(0, 1, 3, Rd, Rn, Rm);
+}
 void ARM64FloatEmitter::EOR(ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm)
 {
 	EmitThreeSame(1, 0, 3, Rd, Rn, Rm);
@@ -3195,6 +3344,60 @@ void ARM64FloatEmitter::UMAX(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm)
 {
 	EmitThreeSame(1, EncodeSize(size), 0xC, Rd, Rn, Rm);
 }
+void ARM64FloatEmitter::ADD(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm)
+{
+	EmitThreeSame(0, EncodeSize(size), 0x10, Rd, Rn, Rm);
+}
+void ARM64FloatEmitter::SUB(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm)
+{
+	EmitThreeSame(1, EncodeSize(size), 0x10, Rd, Rn, Rm);
+}
+void ARM64FloatEmitter::UMAXP(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm)
+{
+	EmitThreeSame(1, EncodeSize(size), 0x14, Rd, Rn, Rm);
+}
+void ARM64FloatEmitter::USHL(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm)
+{
+	EmitThreeSame(1, EncodeSize(size), 0x8, Rd, Rn, Rm);
+}
+void ARM64FloatEmitter::ABS(u8 size, ARM64Reg Rd, ARM64Reg Rn)
+{
+	Emit2RegMisc(IsQuad(Rd), 0, EncodeSize(size), 0xB, Rd, Rn);
+}
+void ARM64FloatEmitter::CLZ(u8 size, ARM64Reg Rd, ARM64Reg Rn)
+{
+	_assert_msg_(size != 64, "%s has no 64-bit form", __FUNCTION__);
+	Emit2RegMisc(IsQuad(Rd), 1, EncodeSize(size), 4, Rd, Rn);
+}
+void ARM64FloatEmitter::UMULL(u8 src_size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm)
+{
+	_assert_msg_(IsQuad(Rd) && !IsQuad(Rn) && src_size < 64, "%s: bad registers or size", __FUNCTION__);
+	Write32((1 << 29) | (0xE << 24) | (EncodeSize(src_size) << 22) | (1 << 21) | (DecodeReg(Rm) << 16) | (0xC << 12) | (DecodeReg(Rn) << 5) | DecodeReg(Rd));
+}
+void ARM64FloatEmitter::UMULL2(u8 src_size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm)
+{
+	_assert_msg_(IsQuad(Rd) && IsQuad(Rn) && src_size < 64, "%s: bad registers or size", __FUNCTION__);
+	Write32((1 << 30) | (1 << 29) | (0xE << 24) | (EncodeSize(src_size) << 22) | (1 << 21) | (DecodeReg(Rm) << 16) | (0xC << 12) | (DecodeReg(Rn) << 5) | DecodeReg(Rd));
+}
+static u32 EncodeUMULLByElement(bool upper, u8 src_size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm, u8 index)
+{
+	_assert_msg_(src_size == 32 && index < 4, "UMULL by element: only 32-bit lanes for now");
+	const u32 L = index & 1, H = (index >> 1) & 1;
+	return ((u32)upper << 30) | (1 << 29) | (0xF << 24) | (2 << 22) | (L << 21) | (DecodeReg(Rm) << 16) | (0xA << 12) | (H << 11) | (DecodeReg(Rn) << 5) | DecodeReg(Rd);
+}
+void ARM64FloatEmitter::UMULL(u8 src_size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm, u8 index)
+{
+	Write32(EncodeUMULLByElement(false, src_size, Rd, Rn, Rm, index));
+}
+void ARM64FloatEmitter::UMULL2(u8 src_size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm, u8 index)
+{
+	Write32(EncodeUMULLByElement(true, src_size, Rd, Rn, Rm, index));
+}
+void ARM64FloatEmitter::ADDV(u8 size, ARM64Reg Rd, ARM64Reg Rn)
+{
+	_assert_msg_(size < 64 && (size < 32 || IsQuad(Rn)), "%s: bad size", __FUNCTION__);
+	Write32((IsQuad(Rn) << 30) | (0xE << 24) | (EncodeSize(size) << 22) | (0x18 << 17) | (0x1B << 12) | (2 << 10) | (DecodeReg(Rn) << 5) | DecodeReg(Rd));
+}
 void ARM64FloatEmitter::SMIN(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm)
 {
 	EmitThreeSame(0, EncodeSize(size), 0xD, Rd, Rn, Rm);
@@ -3283,58 +3486,58 @@ void ARM64FloatEmitter::XTN2(u8 dest_size, ARM64Reg Rd, ARM64Reg Rn)
 }
 
 void ARM64FloatEmitter::CMEQ(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm) {
-	_assert_msg_(!IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
-	EmitThreeSame(true, size >> 4, 0b10001, Rd, Rn, Rm);
+	_assert_msg_(IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
+	EmitThreeSame(true, EncodeSize(size), 0b10001, Rd, Rn, Rm);
 }
 
 void ARM64FloatEmitter::CMGE(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm) {
-	_assert_msg_(!IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
-	EmitThreeSame(false, size >> 4, 0b00111, Rd, Rn, Rm);
+	_assert_msg_(IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
+	EmitThreeSame(false, EncodeSize(size), 0b00111, Rd, Rn, Rm);
 }
 
 void ARM64FloatEmitter::CMGT(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm) {
-	_assert_msg_(!IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
-	EmitThreeSame(false, size >> 4, 0b00110, Rd, Rn, Rm);
+	_assert_msg_(IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
+	EmitThreeSame(false, EncodeSize(size), 0b00110, Rd, Rn, Rm);
 }
 
 void ARM64FloatEmitter::CMHI(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm) {
-	_assert_msg_(!IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
-	EmitThreeSame(true, size >> 4, 0b00110, Rd, Rn, Rm);
+	_assert_msg_(IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
+	EmitThreeSame(true, EncodeSize(size), 0b00110, Rd, Rn, Rm);
 }
 
 void ARM64FloatEmitter::CMHS(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm) {
-	_assert_msg_(!IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
-	EmitThreeSame(true, size >> 4, 0b00111, Rd, Rn, Rm);
+	_assert_msg_(IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
+	EmitThreeSame(true, EncodeSize(size), 0b00111, Rd, Rn, Rm);
 }
 
 void ARM64FloatEmitter::CMTST(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm) {
-	_assert_msg_(!IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
-	EmitThreeSame(false, size >> 4, 0b10001, Rd, Rn, Rm);
+	_assert_msg_(IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
+	EmitThreeSame(false, EncodeSize(size), 0b10001, Rd, Rn, Rm);
 }
 
 void ARM64FloatEmitter::CMEQ(u8 size, ARM64Reg Rd, ARM64Reg Rn) {
-	_assert_msg_(!IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
-	Emit2RegMisc(IsQuad(Rd), false, size >> 4, 0b01001, Rd, Rn);
+	_assert_msg_(IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
+	Emit2RegMisc(IsQuad(Rd), false, EncodeSize(size), 0b01001, Rd, Rn);
 }
 
 void ARM64FloatEmitter::CMGE(u8 size, ARM64Reg Rd, ARM64Reg Rn) {
-	_assert_msg_(!IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
-	Emit2RegMisc(IsQuad(Rd), true, size >> 4, 0b01000, Rd, Rn);
+	_assert_msg_(IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
+	Emit2RegMisc(IsQuad(Rd), true, EncodeSize(size), 0b01000, Rd, Rn);
 }
 
 void ARM64FloatEmitter::CMGT(u8 size, ARM64Reg Rd, ARM64Reg Rn) {
-	_assert_msg_(!IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
-	Emit2RegMisc(IsQuad(Rd), false, size >> 4, 0b01000, Rd, Rn);
+	_assert_msg_(IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
+	Emit2RegMisc(IsQuad(Rd), false, EncodeSize(size), 0b01000, Rd, Rn);
 }
 
 void ARM64FloatEmitter::CMLE(u8 size, ARM64Reg Rd, ARM64Reg Rn) {
-	_assert_msg_(!IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
-	Emit2RegMisc(IsQuad(Rd), true, size >> 4, 0b01001, Rd, Rn);
+	_assert_msg_(IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
+	Emit2RegMisc(IsQuad(Rd), true, EncodeSize(size), 0b01001, Rd, Rn);
 }
 
 void ARM64FloatEmitter::CMLT(u8 size, ARM64Reg Rd, ARM64Reg Rn) {
-	_assert_msg_(!IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
-	Emit2RegMisc(IsQuad(Rd), false, size >> 4, 0b01010, Rd, Rn);
+	_assert_msg_(IsQuad(Rd) || size != 64, "%s cannot be used for scalar double", __FUNCTION__);
+	Emit2RegMisc(IsQuad(Rd), false, EncodeSize(size), 0b01010, Rd, Rn);
 }
 
 // Move
@@ -3586,9 +3789,9 @@ void ARM64FloatEmitter::SCVTF(ARM64Reg Rd, ARM64Reg Rn)
 	if (IsScalar(Rn)) {
 		// Source is in FP register (like destination!). We must use a vector encoding.
 		bool sign = false;
+		int sz = IsDouble(Rn);
 		Rd = DecodeReg(Rd);
 		Rn = DecodeReg(Rn);
-		int sz = IsDouble(Rn);
 		Write32((0x5e << 24) | (sign << 29) | (sz << 22) | (0x876 << 10) | (Rn << 5) | Rd);
 	} else {
 		bool sf = Is64Bit(Rn);
@@ -3604,9 +3807,9 @@ void ARM64FloatEmitter::UCVTF(ARM64Reg Rd, ARM64Reg Rn)
 	if (IsScalar(Rn)) {
 		// Source is in FP register (like destination!). We must use a vector encoding.
 		bool sign = true;
+		int sz = IsDouble(Rn);
 		Rd = DecodeReg(Rd);
 		Rn = DecodeReg(Rn);
-		int sz = IsDouble(Rn);
 		Write32((0x5e << 24) | (sign << 29) | (sz << 22) | (0x876 << 10) | (Rn << 5) | Rd);
 	} else {
 		bool sf = Is64Bit(Rn);
@@ -3845,6 +4048,18 @@ void ARM64FloatEmitter::SHL(u8 dest_size, ARM64Reg Rd, ARM64Reg Rn, u32 shift) {
 	EmitShiftImm(IsQuad(Rd), false, imm >> 3, imm & 7, 0xA, Rd, Rn);
 }
 
+void ARM64FloatEmitter::SLI(u8 dest_size, ARM64Reg Rd, ARM64Reg Rn, u32 shift) {
+	_assert_msg_(shift < dest_size, "%s shift amount must less than the element size!", __FUNCTION__);
+	u32 imm = EncodeImmShiftLeft(dest_size, shift);
+	EmitShiftImm(IsQuad(Rd), true, imm >> 3, imm & 7, 0xA, Rd, Rn);
+}
+
+void ARM64FloatEmitter::USRA(u8 dest_size, ARM64Reg Rd, ARM64Reg Rn, u32 shift) {
+	_assert_msg_(shift > 0 && shift <= dest_size, "%s shift amount out of range!", __FUNCTION__);
+	u32 imm = EncodeImmShiftRight(dest_size, shift);
+	EmitShiftImm(IsQuad(Rd), true, imm >> 3, imm & 7, 0x2, Rd, Rn);
+}
+
 void ARM64FloatEmitter::USHR(u8 dest_size, ARM64Reg Rd, ARM64Reg Rn, u32 shift) {
 	_assert_msg_(shift < dest_size, "%s shift amount must less than the element size!", __FUNCTION__);
 	u32 imm = EncodeImmShiftRight(dest_size, shift);
@@ -3900,7 +4115,7 @@ void ARM64FloatEmitter::FMLA(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm, u8 
 	EmitVectorxElement(0, 2 | (size >> 6), L, 1, H, Rd, Rn, Rm);
 }
 
-void ARM64FloatEmitter::ABI_PushRegisters(uint32_t registers, uint32_t fp_registers) {
+void ARM64FloatEmitter::ABI_PushRegisters(uint32_t registers, uint32_t fp_registers, Arm64UnwindInfo *unwind) {
 	_assert_msg_((registers & 0x60000000) == 0, "ABI_PushRegisters: Do not include FP and LR, those are handled non-conditionally");
 
 	ARM64Reg gprs[32]{}, fprs[32]{};
@@ -3920,27 +4135,55 @@ void ARM64FloatEmitter::ABI_PushRegisters(uint32_t registers, uint32_t fp_regist
 	// Stack is required to be quad-word aligned.
 	if (stack_size < 256) {
 		m_emit->STP(INDEX_PRE, FP, LR, SP, -(s32)stack_size);
+		if (unwind)
+			unwind->SaveFpLrX(m_emit->GetCodePointer(), stack_size);
 	} else {
 		m_emit->SUB(SP, SP, stack_size);
+		if (unwind)
+			unwind->Alloc(m_emit->GetCodePointer(), stack_size);
 		m_emit->STP(INDEX_UNSIGNED, FP, LR, SP, 0);
+		if (unwind)
+			unwind->SaveFpLr(m_emit->GetCodePointer(), 0);
 	}
 	m_emit->MOVfromSP(X29);  // Set new frame pointer
+	if (unwind)
+		unwind->SetFp(m_emit->GetCodePointer());
 	int offset = 16;
 	for (int i = 0; i < num_gprs / 2; i++) {
 		m_emit->STP(INDEX_SIGNED, gprs[i*2], gprs[i*2+1], X29, offset);
+		if (unwind) {
+			if (gprs[i * 2] >= X19 && gprs[i * 2 + 1] == gprs[i * 2] + 1 && offset <= 504)
+				unwind->SaveRegPair(m_emit->GetCodePointer(), gprs[i * 2], offset);
+			else
+				unwind->Nop(m_emit->GetCodePointer());
+		}
 		offset += 16;
 	}
 	if (num_gprs & 1) {
 		m_emit->STR(INDEX_UNSIGNED, gprs[num_gprs - 1], X29, offset);
+		if (unwind) {
+			if (gprs[num_gprs - 1] >= X19 && offset <= 504)
+				unwind->SaveReg(m_emit->GetCodePointer(), gprs[num_gprs - 1], offset);
+			else
+				unwind->Nop(m_emit->GetCodePointer());
+		}
 		offset += 16;
 	}
 
 	for (int i = 0; i < num_fprs / 2; i++) {
 		STP(64, INDEX_SIGNED, fprs[i * 2], fprs[i * 2 + 1], SP, offset);
+		if (unwind) {
+			if (fprs[i * 2] >= D8 && fprs[i * 2] <= D14 && fprs[i * 2 + 1] == fprs[i * 2] + 1 && offset <= 504)
+				unwind->SaveFRegPair(m_emit->GetCodePointer(), fprs[i * 2], offset);
+			else
+				unwind->Nop(m_emit->GetCodePointer());
+		}
 		offset += 16;
 	}
 	if (num_fprs & 1) {
 		STR(64, INDEX_UNSIGNED, fprs[num_fprs - 1], X29, offset);
+		if (unwind)
+			unwind->Nop(m_emit->GetCodePointer());
 		offset += 16;
 	}
 	// Now offset should be == stack_size.
@@ -4381,12 +4624,12 @@ void ARM64XEmitter::SUBSI2R(ARM64Reg Rd, ARM64Reg Rn, u64 imm, ARM64Reg scratch)
 	}
 }
 
-void ARM64CodeBlock::PoisonMemory(int offset) {
+void ARM64CodeBlock::PoisonMemory(int offset, int end) {
 	// So we can adjust region to writable space.  Might be zero.
 	ptrdiff_t writable = m_writable - m_code;
 
 	u32 *ptr = (u32 *)(region + offset + writable);
-	u32 *maxptr = (u32 *)(region + region_size - offset + writable);
+	u32 *maxptr = (u32 *)(region + end + writable);
 	// If our memory isn't a multiple of u32 then this won't write the last remaining bytes with anything
 	// Less than optimal, but there would be nothing we could do but throw a runtime warning anyway.
 	// AArch64: 0xD4200000 = BRK 0

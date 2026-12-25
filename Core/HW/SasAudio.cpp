@@ -22,7 +22,7 @@
 #include "Common/Serialize/SerializeFuncs.h"
 #include "Core/MemMapHelpers.h"
 #include "Core/HLE/sceAtrac.h"
-#include "Core/Config.h"
+#include "Core/HLE/scePower.h"
 #include "Core/Reporting.h"
 #include "Core/Util/AudioFormat.h"
 #include "Core/System.h"
@@ -115,6 +115,20 @@ void VagDecoder::DecodeBlock(const u8 *&read_pointer) {
 	read_pointer = readp;
 }
 
+void VagDecoder::DecodeAll(const u8 *data, size_t size, std::vector<s16> *out) {
+	VagDecoder dec;
+	dec.Start(0, (u32)size, false);
+	out->reserve(out->size() + size / 16 * 28);
+	const u8 *readp = data;
+	while (true) {
+		dec.DecodeBlock(readp);
+		if (dec.End()) {
+			break;
+		}
+		out->insert(out->end(), dec.samples, dec.samples + 28);
+	}
+}
+
 void VagDecoder::GetSamples(s16 *outSamples, int numSamples) {
 	if (end_) {
 		memset(outSamples, 0, numSamples * sizeof(s16));
@@ -172,6 +186,13 @@ void VagDecoder::DoState(PointerWrap &p) {
 		}
 	}
 	Do(p, curSample);
+	// States from before 2018 saved idle voices uninitialized, so this can be garbage. The voice
+	// is ended instead, as GetSamples would index samples with it.
+	const bool badSample = curSample < 0 || curSample > (int)ARRAY_SIZE(samples);
+	if (badSample) {
+		WARN_LOG(Log::SaveState, "Bad VAG sample position %d, ending the voice", curSample);
+		curSample = (int)ARRAY_SIZE(samples);
+	}
 
 	Do(p, data_);
 	Do(p, read_);
@@ -185,6 +206,17 @@ void VagDecoder::DoState(PointerWrap &p) {
 	Do(p, loopEnabled_);
 	Do(p, loopAtNextBlock_);
 	Do(p, end_);
+	// GetSamples checks the read position against the blocks once, but loops back by block number
+	// without checking again.
+	const bool badBlocks = numBlocks_ < 0 || curBlock_ > numBlocks_ || loopStartBlock_ >= numBlocks_ ||
+		!Memory::IsValidRange(data_, (u32)numBlocks_ * 16);
+	if (p.mode == p.MODE_READ && badBlocks && !end_) {
+		WARN_LOG(Log::SaveState, "Bad VAG blocks (%d of %d, loop %d), ending the voice", curBlock_, numBlocks_, loopStartBlock_);
+		end_ = true;
+	}
+	if (badSample) {
+		end_ = true;
+	}
 }
 
 // The context pointer is assumed to be valid.
@@ -210,23 +242,33 @@ void SasAtrac3::GetNextSamples(s16 *outbuf, int wantedSamples) {
 		buf_ = new s16[0x800];
 	}
 
+	const int wantedbytes = wantedSamples * sizeof(s16);
+	if (end_) {
+		// Once ended, the voice stays ended.
+		memset(outbuf, 0, wantedbytes);
+		return;
+	}
+
 	int finish = 0;
-	int wantedbytes = wantedSamples * sizeof(s16);
 	while (!finish && sampleQueue_->getQueueSize() < wantedbytes) {
 		int numSamples = 0;
 		AtracSasDecodeData(atracID_, (u8*)buf_, &numSamples, &finish);
-		if (numSamples > 0)
-			sampleQueue_->push((u8*)buf_, numSamples * sizeof(s16));
-		else
-			finish = 1;
+		if (numSamples <= 0) {
+			// Either the end, or a stream waiting for its next buffer, which plays silence.
+			break;
+		}
+		sampleQueue_->push((u8*)buf_, numSamples * sizeof(s16));
 	}
-	sampleQueue_->pop_front((u8*)outbuf, wantedbytes);
+	const int gotbytes = sampleQueue_->pop_front((u8*)outbuf, wantedbytes);
+	if (gotbytes < wantedbytes) {
+		memset((u8 *)outbuf + gotbytes, 0, wantedbytes - gotbytes);
+	}
 	end_ = finish == 1;
 }
 
 int SasAtrac3::Concatenate(u32 bufPtr, u32 addbytes) {
 	if (atracID_ >= 0) {
-		AtracSasAddStreamData(atracID_, bufPtr, addbytes);
+		return AtracSasAddStreamData(atracID_, bufPtr, addbytes);
 	}
 	return 0;
 }
@@ -450,20 +492,34 @@ void SasInstance::SetGrainSize(int newGrainSize) {
 	memset(sendBufferProcessed, 0, sizeof(s16) * grainSize * 2);
 }
 
+// How long the Media Engine takes to mix one grain. Measured on a PSP (pspautotests
+// audio/timing/sastiming) at 222MHz: a fixed 110us plus 0.49us per sample of grain, plus per
+// playing voice and sample 0.445us + 0.0675us per unit of pitch ratio for VAG (a faster voice
+// decodes more ADPCM), 0.405us + 0.0675us for PCM and 0.41us for noise, plus 0.64us per sample
+// when a reverb type is set (the type doesn't matter; wet with no reverb type is free). Linear to
+// within 1% from 64 to 2048 samples and 0 to 32 voices - 32 VAG voices at 512 samples take 8.7ms.
 int SasInstance::EstimateMixUs() {
-	int voicesPlayingCount = 0;
-
+	float us = 110.0f + 0.49f * grainSize;
 	for (int v = 0; v < PSP_SAS_VOICES_MAX; v++) {
-		SasVoice &voice = voices[v];
-		if (!voice.playing || voice.paused)
+		const SasVoice &voice = voices[v];
+		if (!voice.playing || voice.paused) {
 			continue;
-		voicesPlayingCount++;
+		}
+		const float pitchRatio = voice.pitch / (float)PSP_SAS_PITCH_BASE;
+		float perSample;
+		switch (voice.type) {
+		case VOICETYPE_PCM: perSample = 0.405f + 0.0675f * pitchRatio; break;
+		case VOICETYPE_NOISE:
+		case VOICETYPE_TRIWAVE:
+		case VOICETYPE_PULSEWAVE: perSample = 0.41f; break;
+		default: perSample = 0.445f + 0.0675f * pitchRatio; break;
+		}
+		us += perSample * grainSize;
 	}
-
-	// Each voice costs extra time, and each byte of grain costs extra time.
-	int cycles = 20 + voicesPlayingCount * 68 + (grainSize * 60) / 100;
-	// Cap to 1200 to fix FFT, see issue #9956.
-	return std::min(cycles, 1200);
+	if (waveformEffect.type >= 0 && waveformEffect.isWetOn) {
+		us += 0.64f * grainSize;
+	}
+	return PowerScaleFromDefaultClock((int)us);
 }
 
 void SasVoice::ReadSamples(s16 *output, int numSamples) {
@@ -590,7 +646,9 @@ void SasInstance::MixVoice(SasVoice &voice) {
 
 			// The maximum envelope height (PSP_SAS_ENVELOPE_HEIGHT_MAX) is (1 << 30) - 1.
 			// Reduce it to 14 bits, by shifting off 15.  Round up by adding (1 << 14) first.
-			int envelopeValue = voice.envelope.GetHeight();
+			// A fast decay can leave the height below zero for a sample, as the switch to sustain
+			// doesn't reset it. Don't let that invert the waveform into a full-scale click.
+			int envelopeValue = std::max(voice.envelope.GetHeight(), 0);
 			voice.envelope.Step();
 			envelopeValue = (envelopeValue + (1 << 14)) >> 15;
 
@@ -639,7 +697,9 @@ void SasInstance::Mix(u32 outAddr, u32 inAddr, int leftVol, int rightVol, bool m
 	// Then mix the send buffer in with the rest.
 
 	// Alright, all voices mixed. Let's convert and clip, and at the same time, wipe mixBuffer for next time. Could also dither.
-	s16 *outp = (s16 *)Memory::GetPointerWriteRangeOrException(outAddr, 4 * grainSize);
+	// Raw mode writes four planes of grainSize samples, mixed mode two interleaved.
+	const u32 outBytes = (outputMode == PSP_SAS_OUTPUTMODE_MIXED ? 4 : 8) * grainSize;
+	s16 *outp = (s16 *)Memory::GetPointerWriteRangeOrException(outAddr, outBytes);
 	const s16 *inp = inAddr ? (const s16 *)Memory::GetPointerRangeOrException(inAddr, 4 * grainSize) : 0;
 	if (!outp) {
 		WARN_LOG_REPORT(Log::sceSas, "Bad SAS Mix output address: %08x, grain=%d", outAddr, grainSize);
@@ -656,7 +716,6 @@ void SasInstance::Mix(u32 outAddr, u32 inAddr, int leftVol, int rightVol, bool m
 		s16 *outpR = outp + grainSize * 1;
 		s16 *outpSendL = outp + grainSize * 2;
 		s16 *outpSendR = outp + grainSize * 3;
-		WARN_LOG_REPORT_ONCE(sasraw, Log::SasMix, "sceSasCore: raw outputMode");
 		for (int i = 0; i < grainSize * 2; i += 2) {
 			*outpL++ = clamp_s16(mixBuffer[i + 0]);
 			*outpR++ = clamp_s16(mixBuffer[i + 1]);
@@ -742,14 +801,23 @@ void SasInstance::SetWaveformEffectParams(int delay, int feedback) {
 // See http://report.ppsspp.org/logs/kind/772 for a list of games that use different types. Maybe can help us figure out
 // which is which.
 void SasInstance::ApplyWaveformEffect() {
-	// First, downsample the send buffer to 22khz. We do this naively for now.
-	for (int i = 0; i < grainSize / 2; i++) {
-		sendBufferDownsampled[i * 2] = clamp_s16(sendBuffer[i * 4]);
-		sendBufferDownsampled[i * 2 + 1] = clamp_s16(sendBuffer[i * 4 + 1]);
+	// Volume max is 0x1000, while our factor is up to 0x8000. Shifting left by 3 fixes that.
+	const int volLeft = (uint16_t)(waveformEffect.leftVol << 3);
+	const int volRight = (uint16_t)(waveformEffect.rightVol << 3);
+
+	if (reverb_.GetPreset() == -1) {
+		// With no reverb selected, the ME runs a separate loop at the full 44.1khz, so the send
+		// goes straight through (tests/audio/reverb/upsample: a 22.05khz tone survives).
+		for (int i = 0; i < grainSize * 2; i += 2) {
+			sendBufferProcessed[i + 0] = clamp_s16(clamp_s16(sendBuffer[i + 0]) * volLeft >> 15);
+			sendBufferProcessed[i + 1] = clamp_s16(clamp_s16(sendBuffer[i + 1]) * volRight >> 15);
+		}
+		return;
 	}
 
-	// Volume max is 0x1000, while our factor is up to 0x8000. Shifting left by 3 fixes that.
-	reverb_.ProcessReverb(sendBufferProcessed, sendBufferDownsampled, grainSize / 2, (uint16_t)(waveformEffect.leftVol << 3), (uint16_t)(waveformEffect.rightVol << 3));
+	// First, downsample the send buffer to 22khz, with a filter the hardware doesn't have.
+	reverb_.DownsampleSend(sendBufferDownsampled, sendBuffer, grainSize / 2);
+	reverb_.ProcessReverb(sendBufferProcessed, sendBufferDownsampled, grainSize / 2, volLeft, volRight);
 }
 
 void SasInstance::DoState(PointerWrap &p) {
@@ -758,7 +826,14 @@ void SasInstance::DoState(PointerWrap &p) {
 		return;
 
 	Do(p, grainSize);
+	// The buffers below were saved at this size.
+	const int savedGrainSize = grainSize;
 	if (p.mode == p.MODE_READ) {
+		if (grainSize > PSP_SAS_MAX_GRAIN) {
+			// Up to 1.20, sceSasSetGrain took any size. The mixer's buffers don't fit more.
+			WARN_LOG(Log::SaveState, "SAS grain size %d in savestate is too big, using %d", grainSize, PSP_SAS_MAX_GRAIN);
+			grainSize = PSP_SAS_MAX_GRAIN;
+		}
 		if (grainSize > 0) {
 			SetGrainSize(grainSize);
 		} else {
@@ -767,20 +842,34 @@ void SasInstance::DoState(PointerWrap &p) {
 	}
 
 	Do(p, maxVoices);
+	if (maxVoices <= 0 || maxVoices > PSP_SAS_VOICES_MAX) {
+		ERROR_LOG(Log::SaveState, "Bad SAS voice count %d", maxVoices);
+		p.SetError(p.ERROR_FAILURE);
+		return;
+	}
 	Do(p, sampleRate);
 	Do(p, outputMode);
 
-	// SetGrainSize() / ClearGrainSize() should've made our buffers match.
-	if (mixBuffer != NULL && grainSize > 0) {
-		DoArray(p, mixBuffer, grainSize * 2);
+	// SetGrainSize() / ClearGrainSize() should've made our buffers match, unless the grain was too big above.
+	// Then the saved contents are skipped.
+	auto doGrainBuffer = [&](s32 *buffer) {
+		if (savedGrainSize == grainSize) {
+			DoArray(p, buffer, grainSize * 2);
+		} else {
+			std::vector<s32> skipped(savedGrainSize * 2);
+			DoArray(p, skipped.data(), (int)skipped.size());
+		}
+	};
+	if (mixBuffer != NULL && savedGrainSize > 0) {
+		doGrainBuffer(mixBuffer);
 	}
-	if (sendBuffer != NULL && grainSize > 0) {
-		DoArray(p, sendBuffer, grainSize * 2);
+	if (sendBuffer != NULL && savedGrainSize > 0) {
+		doGrainBuffer(sendBuffer);
 	}
-	if (sendBuffer != NULL && grainSize > 0) {
+	if (sendBuffer != NULL && savedGrainSize > 0) {
 		// Backwards compat
-		int16_t *resampleBuf = new int16_t[grainSize * 4 + 3]();
-		DoArray(p, resampleBuf, grainSize * 4 + 3);
+		int16_t *resampleBuf = new int16_t[savedGrainSize * 4 + 3]();
+		DoArray(p, resampleBuf, savedGrainSize * 4 + 3);
 		delete[] resampleBuf;
 	}
 
@@ -788,6 +877,7 @@ void SasInstance::DoState(PointerWrap &p) {
 	Do(p, n);
 	if (n != PSP_SAS_VOICES_MAX) {
 		ERROR_LOG(Log::SaveState, "Wrong number of SAS voices");
+		p.SetError(p.ERROR_FAILURE);
 		return;
 	}
 	DoArray(p, voices, ARRAY_SIZE(voices));
@@ -855,6 +945,14 @@ void SasVoice::DoState(PointerWrap &p) {
 
 	Do(p, sampleFrac);
 	Do(p, pitch);
+	// Mixing leaves less than a sample in sampleFrac, and indexes its temp buffer by it and pitch.
+	// ReadSamples() needs the PCM positions inside the buffer.
+	if (sampleFrac >= PSP_SAS_PITCH_BASE || pitch < PSP_SAS_PITCH_MIN || pitch > PSP_SAS_PITCH_MAX ||
+		(type == VOICETYPE_PCM && (pcmSize <= 0 || pcmIndex < 0 || pcmIndex > pcmSize || pcmLoopPos < 0 || pcmLoopPos >= pcmSize))) {
+		ERROR_LOG(Log::SaveState, "Bad SAS voice state");
+		p.SetError(p.ERROR_FAILURE);
+		return;
+	}
 	Do(p, loop);
 	if (s < 2 && type == VOICETYPE_PCM) {
 		// We set loop incorrectly before, and always looped.

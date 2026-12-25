@@ -16,7 +16,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
-import android.content.pm.ConfigurationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
@@ -24,16 +23,27 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.hardware.display.DeviceProductInfo;
+import android.hardware.display.DisplayManager;
 import android.hardware.input.InputManager;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Looper;
 import android.os.PowerManager;
+import android.os.StrictMode;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.text.InputType;
+import android.text.TextUtils;
+import android.util.DisplayMetrics;
 import android.util.Log;
+import android.util.TypedValue;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
@@ -47,14 +57,18 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.MimeTypeMap;
+import android.widget.Button;
 import android.widget.EditText;
-import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.RequiresApi;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.FileProvider;
 import androidx.core.graphics.Insets;
 import androidx.core.view.DisplayCutoutCompat;
 import androidx.core.view.ViewCompat;
@@ -69,6 +83,7 @@ import java.util.List;
 import java.util.Locale;
 import java.io.File;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -78,23 +93,44 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 	// Allows us to skip a lot of initialization on secondary calls to onCreate.
 	private static boolean initialized = false;
 
-	// False to use Vulkan, queried from C++ after NativeApp.init.
-	private static boolean javaGL = true;
+	// The activity that owns the native side (the render thread, the audio). Usually the only one alive, but
+	// not always: after a finish() and a quick relaunch, Android creates and resumes the new activity before
+	// the old one's onStop and onDestroy, which then must leave the native side alone. Weak, so this alone
+	// doesn't keep a destroyed activity around.
+	private static WeakReference<PpssppActivity> currentActivity = new WeakReference<>(null);
+	// Numbers the activities, for the log.
+	private static int activityCounter = 0;
+	private int activityNumber = 0;
 
-	// Lifecycle tracker, to detect erroneous states.
-	private final LifeCycle lifeCycle = new LifeCycle();
-
-	// Graphics and audio interfaces for Vulkan (javaGL = false)
+	// The surface we hand to the native render loop thread, for both OpenGL and Vulkan.
 	private NativeSurfaceView mSurfaceView;
+	// Which bars updateSystemUiVisibility hid. Before Android 11, the insets don't tell us: decorFitsSystemWindows(false)
+	// sets LAYOUT_STABLE, so they keep the space of hidden bars.
+	private boolean statusBarsHidden = false;
+	private boolean navigationBarsHidden = false;
+	// For watchSystemBarsLegacy. The count is reset on focus and configuration changes, so a system that keeps showing
+	// the bars doesn't get a flickering loop.
+	private static final int MAX_REHIDE_ATTEMPTS = 3;
+	private int rehideAttempts = 0;
+	private int reportedSystemUiVisibility = 0;
+	private final Runnable rehideSystemBars = this::rehideSystemBars;
+	private final Runnable updateSystemUiVisibilityRunnable = () -> {
+		if (!isDestroyed()) {
+			updateSystemUiVisibility();
+		}
+	};
 	private Surface mSurface;
 
-	// Graphics and audio interfaces for Java EGL (javaGL = true)
-	private NativeGLSurfaceView mGLSurfaceView;
-	protected NativeRenderer nativeRenderer;
-
 	// For accelerometer sensing.
+	// The sensor service's first call (the sensor list) has been slow enough to ANR, so everything that talks
+	// to it runs in order on this thread. The events arrive here too: at game rate they kept a slow main thread busy,
+	// and some ROMs make a binder call per event.
+	private HandlerThread sensorThread;
+	private Handler sensorHandler;
+	// Only touched on sensorThread.
 	private SensorManager mSensorManager;
 	private Sensor mAccelerometer;
+	private Sensor mGyroscope;
 
 	private String shortcutParam = "";
 	private static String overrideShortcutParam = null;
@@ -105,32 +141,63 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 
 	private boolean sustainedPerfSupported;
 
-	private View navigationCallbackView = null;
-
 	// audioFocusChangeListener to listen to changes in audio state
 	private AudioFocusChangeListener audioFocusChangeListener;
 	private AudioManager audioManager;
 	private InputManager.InputDeviceListener inputDeviceListener;
 
+	// The game on a second display, while there's one (and the backend can draw to it) and we're started.
+	private ExternalDisplayPresentation externalDisplayPresentation;
+	private boolean externalDisplayWatched = false;
+	// The last display list sent to the native side (System Information).
+	private String lastDisplayDescription = "";
+	private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
+		@Override
+		public void onDisplayAdded(int displayId) {
+			updateExternalDisplay();
+		}
+
+		@Override
+		public void onDisplayRemoved(int displayId) {
+			updateExternalDisplay();
+		}
+
+		@Override
+		public void onDisplayChanged(int displayId) {
+			// The device's own screen changes all the time (refresh rate).
+			if (displayId != Display.DEFAULT_DISPLAY) {
+				updateExternalDisplay();
+			}
+		}
+	};
+
 	// This is to avoid losing the game/menu state etc when we are just
 	// switched-away from or rotated etc.
 	private boolean shuttingDown;
+	// Shutting down for a graphics restart (recreate), which comes back up in this process.
+	private boolean restarting;
+
+	// There's one render loop thread. Whether it runs, and on which activity's surface (activityNumber).
+	// surfaceChanged also fires for rotations and resizes, where the thread just keeps going.
+	private static boolean renderLoopRunning = false;
+	private static int renderLoopActivity = 0;
 
 	// Allow for multiple connected gamepads but just consider them the same for now.
 	// Actually this is not entirely true, see the code.
 	private final ArrayList<InputDeviceState> inputPlayers = new ArrayList<>();
 
-	private PowerSaveModeReceiver mPowerSaveModeReceiver = null;
-	private SizeManager sizeManager = null;
+	// The open input boxes. There can be two, if a game's OSK pops up over a UI one.
+	private final ArrayList<AlertDialog> inputDialogs = new ArrayList<>();
+	private NativeSurfaceManager surfaceManager = null;
 	private static LocationHelper mLocationHelper;
 	private static InfraredHelper mInfraredHelper;
+	private static boolean mInfraredHelperFailed = false;
 	private static CameraHelper mCameraHelper;
 
 	private static final String[] permissionsForStorage = {
 		Manifest.permission.WRITE_EXTERNAL_STORAGE,
 	};
 	private static final String[] permissionsForLocation = {
-		Manifest.permission.ACCESS_FINE_LOCATION,
 		Manifest.permission.ACCESS_COARSE_LOCATION,
 	};
 	private static final String[] permissionsForCamera = {
@@ -239,7 +306,8 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 				NativeApp.sendMessageFromJava("permission_denied", "storage");
 			}
 
-			if (Build.VERSION.SDK_INT >= 35) {
+			// ACCESS_LOCAL_NETWORK exists from Android 17 (API 37). Earlier versions report it as denied.
+			if (Build.VERSION.SDK_INT >= 37) {
 				if (this.checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") == PackageManager.PERMISSION_GRANTED) {
 					NativeApp.sendMessageFromJava("permission_granted", "local_network");
 				} else {
@@ -252,6 +320,10 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 	}
 
 	boolean permissionsGranted(String[] permissions, int[] grantResults) {
+		// Empty arrays mean the request was cancelled (for example by another one arriving).
+		if (grantResults.length == 0 || grantResults.length < permissions.length) {
+			return false;
+		}
 		for (int i = 0; i < permissions.length; i++) {
 			if (grantResults[i] != PackageManager.PERMISSION_GRANTED)
 				return false;
@@ -359,21 +431,9 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		return current.getAbsolutePath();
 	}
 
-	private boolean detectOpenGLES20() {
-		ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-		ConfigurationInfo info = am.getDeviceConfigurationInfo();
-		return info.reqGlEsVersion >= 0x20000;
-	}
-
-	private boolean detectOpenGLES30() {
-		ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-		ConfigurationInfo info = am.getDeviceConfigurationInfo();
-		return info.reqGlEsVersion >= 0x30000;
-	}
-
-	public void Initialize() {
-		// Initialize audio classes. Do this here since detectOptimalAudioSettings()
-		// needs audioManager
+	// What every activity needs for itself, not just the first one (Initialize).
+	private void initActivityServices() {
+		// detectOptimalAudioSettings() needs audioManager.
 		this.audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
 		if (this.audioManager != null) {
 			this.audioFocusChangeListener = new AudioFocusChangeListener();
@@ -390,11 +450,12 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 				NativeApp.sendMessageFromJava("sustained_perf_supported", "1");
 			}
 		}
+		if (isExternalDisplayBlocked()) {
+			NativeApp.sendMessageFromJava("external_display_blocked", "1");
+		}
+	}
 
-		// isLandscape is used to trigger GetAppInfo currently, we
-		boolean landscape = NativeApp.isLandscape();
-		Log.d(TAG, "Landscape: " + landscape);
-
+	public void Initialize() {
 		ApplicationInfo appInfo = getApplicationInfo();
 
 		int deviceType = NativeApp.DEVICE_TYPE_MOBILE;
@@ -423,29 +484,6 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		Log.i(TAG, "Ext storage: " + extStorageState + " " + extStorageDir);
 		Log.i(TAG, "Ext files dir: " + externalFilesDir);
 
-		String additionalStorageDirs = "";
-		try {
-			ArrayList<String> sdCards = getSdCardPaths(this);
-
-			// String.join doesn't exist on old devices (???).
-			StringBuilder s = new StringBuilder();
-			for (int i = 0; i < sdCards.size(); i++) {
-				String sdCard = sdCards.get(i);
-				Log.i(TAG, "SD card: " + sdCard);
-				s.append(sdCard);
-				if (i != sdCards.size() - 1) {
-					s.append(":");
-				}
-			}
-			additionalStorageDirs = s.toString();
-		}
-		catch (Exception e) {
-			NativeApp.reportException(e, null);
-			Log.e(TAG, "Failed to get SD storage dirs: " + e);
-		}
-
-		Log.i(TAG, "End of storage paths");
-
 		File filesDir = this.getFilesDir();
 		String dataDir = null;
 		if (filesDir != null) {
@@ -453,7 +491,9 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			dataDir = filesDir.getAbsolutePath();
 		}
 		String apkFilePath = appInfo.sourceDir;
-		String cacheDir = getCacheDir().getAbsolutePath();
+		File cacheDirFile = getCacheDir();
+		// Can be null under the same storage conditions as getFilesDir().
+		String cacheDir = cacheDirFile != null ? cacheDirFile.getAbsolutePath() : null;
 
 		String model = Build.MANUFACTURER + ":" + Build.MODEL;
 		String languageRegion = Locale.getDefault().getLanguage() + "_" + Locale.getDefault().getCountry();
@@ -464,43 +504,49 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		PackageManager packageManager = getPackageManager();
 		String installerName = getInstallerName(packageManager);
 
-		int smallestScreenWidthDp = getResources().getConfiguration().smallestScreenWidthDp;
 		NativeApp.audioConfig(optimalFramesPerBuffer, optimalSampleRate);
-		NativeApp.init(model, deviceType, languageRegion, apkFilePath, dataDir, extStorageDir, externalFilesDir, nativeLibDir, additionalStorageDirs, cacheDir, shortcut, installerName, Build.VERSION.SDK_INT, Build.BOARD, smallestScreenWidthDp);
+		NativeApp.init(model, deviceType, languageRegion, apkFilePath, dataDir, extStorageDir, externalFilesDir, nativeLibDir, "", cacheDir, shortcut, installerName, Build.VERSION.SDK_INT, Build.BOARD);
 
-		// Allow C++ to tell us to use JavaGL or not.
-		javaGL = "true".equalsIgnoreCase(NativeApp.queryConfig("androidJavaGL"));
+		// Finding the SD cards does a statfs per parent directory, which can block on a slow card, so not on the UI thread.
+		final Context appContext = getApplicationContext();
+		new Thread(() -> {
+			try {
+				ArrayList<String> sdCards = getSdCardPaths(appContext);
+				if (!sdCards.isEmpty()) {
+					// String.join doesn't exist on old devices.
+					StringBuilder s = new StringBuilder();
+					for (int i = 0; i < sdCards.size(); i++) {
+						Log.i(TAG, "SD card: " + sdCards.get(i));
+						if (i != 0) {
+							s.append(":");
+						}
+						s.append(sdCards.get(i));
+					}
+					NativeApp.sendMessageFromJava("additionalStorageDirs", s.toString());
+				}
+			} catch (Exception e) {
+				NativeApp.reportException(e, null);
+				Log.e(TAG, "Failed to get SD storage dirs: " + e);
+			}
+		}, "SdCardPaths").start();
+
+		// Both need the config.
+		ContentUri.flushShortcutUris(this);
+		ContentUri.manageUriGrants(this);
 
 		sendInitialGrants();
 
 		// OK, config should be initialized, we can query for screen rotation.
 		updateScreenRotation("Initialize");
 
-		// Detect OpenGL support.
-		// We don't currently use this detection for anything but good to have in the log.
-		if (!detectOpenGLES20()) {
-			Log.i(TAG, "OpenGL ES 2.0 NOT detected. Things will likely go badly.");
-		} else {
-			if (detectOpenGLES30()) {
-				Log.i(TAG, "OpenGL ES 3.0 detected.");
-			} else {
-				Log.i(TAG, "OpenGL ES 2.0 detected.");
-			}
-		}
-
+		// These are static and outlive the activity, and the system services they look up hang on to
+		// the context they came from. So don't give them the activity.
 		if (mLocationHelper == null) {
-			mLocationHelper = new LocationHelper(this);
+			mLocationHelper = new LocationHelper(getApplicationContext());
 		}
-		try {
-			if (mInfraredHelper == null) {
-				mInfraredHelper = new InfraredHelper(this);
-			}
-		} catch (Exception e) {
-			mInfraredHelper = null;
-			Log.i(TAG, "InfraredHelper exception: " + e);
+		if (mCameraHelper == null) {
+			mCameraHelper = new CameraHelper(getApplicationContext());
 		}
-		// android.graphics.SurfaceTexture is not available before version 11.
-		mCameraHelper = new CameraHelper(this);
 	}
 
 	@NonNull
@@ -536,13 +582,12 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		}
 	}
 
+	private static final int ORIENTATION_UNKNOWN = Integer.MIN_VALUE;
+	// What we last asked for. Only this activity sets it.
+	private int requestedOrientation = ORIENTATION_UNKNOWN;
+
 	@SuppressLint("SourceLockedOrientationActivity")
 	private void updateScreenRotation(String cause) {
-		if (Build.VERSION.SDK_INT >= 37 && getResources().getConfiguration().smallestScreenWidthDp >= 600) {
-			// Android 17+ on large screens (sw600dp+) ignores orientation requests to push for adaptive apps.
-			// If we try anyway, it's just a waste of time and might cause weirdness.
-			return;
-		}
 		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
 			if (isInMultiWindowMode()) {
 				// Do not try to enforce rotation! This can result in re-init loops.
@@ -561,7 +606,7 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			return;
 		}
 
-		// WARNING: when adding new modes here, check SizeManager's workaround in surfaceCreated.j
+		// WARNING: when adding new modes here, check NativeSurfaceManager.surfaceCreated.
 
 		int nativeRotation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
 		switch (rot) {
@@ -585,23 +630,34 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 				break;
 		}
 
-		if (getRequestedOrientation() != nativeRotation) {
+		// getRequestedOrientation is a binder call, which has been slow enough to ANR in onResume, so only ask once.
+		if (requestedOrientation == ORIENTATION_UNKNOWN) {
+			requestedOrientation = getRequestedOrientation();
+		}
+		if (requestedOrientation != nativeRotation) {
 			Log.i(TAG, "Changing requested rotation to " + rot + " ('" + rotString + "') (" + cause + ")");
 			setRequestedOrientation(nativeRotation);
+			requestedOrientation = nativeRotation;
 		} else {
 			Log.i(TAG, "Rotation already set.");
 		}
 	}
 
-	private boolean useImmersive() {
-		String immersive = NativeApp.queryConfig("immersiveMode");
+	// The setting is per orientation. During a rotation the native side still has the old one (it follows
+	// the surface size), so say which one we mean.
+	private boolean useImmersive(int orientation) {
+		boolean portrait = orientation == Configuration.ORIENTATION_PORTRAIT;
+		String immersive = NativeApp.queryConfig(portrait ? "immersiveModePortrait" : "immersiveModeLandscape");
 		return immersive.equals("1");
 	}
 
-	@SuppressLint("InlinedApi")
 	private void updateSystemUiVisibility() {
+		updateSystemUiVisibility(getResources().getConfiguration().orientation);
+	}
+
+	@SuppressLint("InlinedApi")
+	private void updateSystemUiVisibility(int orientation) {
 		Window window = getWindow();
-		int orientation = getResources().getConfiguration().orientation;
 
 		WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
 
@@ -611,45 +667,163 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			controller.setAppearanceLightNavigationBars(false);
 		}
 		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-			// This tells Android to not add any automatic shadows.
-			window.setStatusBarContrastEnforced(false);
-			window.setNavigationBarContrastEnforced(true);  // we do want this on the nav bar, for now.
+			// This tells Android to not add any automatic shadows. Each change redoes the bar views (which some ROMs
+			// hook with slow calls), and this runs on every focus change, so only when needed.
+			if (window.isStatusBarContrastEnforced()) {
+				window.setStatusBarContrastEnforced(false);
+			}
+			if (!window.isNavigationBarContrastEnforced()) {
+				window.setNavigationBarContrastEnforced(true);  // we do want this on the nav bar, for now.
+			}
 		}
 
-		window.setStatusBarColor(Color.TRANSPARENT);
-		window.setNavigationBarColor(0x80000000);
+		// setStatusBarColor makes a binder call (setTaskDescription) even when the color doesn't change,
+		// and this runs on every focus and configuration change. That call has been slow enough to ANR.
+		if (window.getStatusBarColor() != Color.TRANSPARENT) {
+			window.setStatusBarColor(Color.TRANSPARENT);
+		}
+		if (window.getNavigationBarColor() != 0x80000000) {
+			window.setNavigationBarColor(0x80000000);
+		}
 
 		controller.setSystemBarsBehavior(
 			WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
 		);
 
-		if (orientation == Configuration.ORIENTATION_LANDSCAPE) {
-			if (useImmersive()) {
-				controller.hide(WindowInsetsCompat.Type.statusBars() | WindowInsetsCompat.Type.navigationBars());
-			} else {
-				controller.hide(WindowInsetsCompat.Type.statusBars());  // we always hide the status bar in landscape.
-				controller.show(WindowInsetsCompat.Type.navigationBars());
-			}
+		// We always hide the status bar in landscape. In split screen and other multi-window modes the system
+		// shows the bars anyway, so leave room for them.
+		final boolean multiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode();
+		final boolean immersive = useImmersive(orientation);
+		statusBarsHidden = !multiWindow && (immersive || orientation == Configuration.ORIENTATION_LANDSCAPE);
+		navigationBarsHidden = !multiWindow && immersive;
+		if (statusBarsHidden) {
+			controller.hide(WindowInsetsCompat.Type.statusBars());
 		} else {
-			if (useImmersive()) {
-				controller.hide(WindowInsetsCompat.Type.statusBars() | WindowInsetsCompat.Type.navigationBars());
-			} else {
-				controller.show(WindowInsetsCompat.Type.statusBars() | WindowInsetsCompat.Type.navigationBars());
-			}
+			controller.show(WindowInsetsCompat.Type.statusBars());
+		}
+		if (navigationBarsHidden) {
+			controller.hide(WindowInsetsCompat.Type.navigationBars());
+		} else {
+			controller.show(WindowInsetsCompat.Type.navigationBars());
+		}
+		// With LAYOUT_STABLE the insets may not change, so the listener wouldn't pick up what we hid.
+		if (mSurfaceView != null) {
+			ViewCompat.requestApplyInsets(mSurfaceView);
 		}
 
-		sizeManager.checkDisplayMeasurements();
+		surfaceManager.updateDisplayMeasurements();
 	}
 
-	public native boolean runVulkanRenderLoop(Surface surface);
+	// Before Android 11, the bars are hidden with view flags, and the system can show them again while we still
+	// want them hidden (reported on an Xperia XZ1 on Android 9 at startup, where toggling the setting off and on
+	// fixed it). Swipes don't come here: with IMMERSIVE_STICKY they don't change the flags.
+	@SuppressWarnings("deprecation")
+	private void watchSystemBarsLegacy() {
+		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+			return;
+		}
+		final View decorView = getWindow().getDecorView();
+		decorView.setOnSystemUiVisibilityChangeListener(visibility -> {
+			reportedSystemUiVisibility = visibility;
+			if (hiddenBarsShown() == 0) {
+				return;
+			}
+			if (rehideAttempts >= MAX_REHIDE_ATTEMPTS) {
+				Log.w(TAG, "System bars shown again (visibility " + Integer.toHexString(visibility) + "), giving up hiding them");
+				return;
+			}
+			Log.i(TAG, "System bars we hid are shown (visibility " + Integer.toHexString(visibility) + "), hiding them again");
+			decorView.removeCallbacks(rehideSystemBars);
+			decorView.postDelayed(rehideSystemBars, 500);
+		});
+	}
+
+	// The flags of the bars we want hidden that the system last reported as shown.
+	@SuppressWarnings("deprecation")
+	private int hiddenBarsShown() {
+		int hideFlags = (navigationBarsHidden ? View.SYSTEM_UI_FLAG_HIDE_NAVIGATION : 0) | (statusBarsHidden ? View.SYSTEM_UI_FLAG_FULLSCREEN : 0);
+		return hideFlags & ~reportedSystemUiVisibility;
+	}
+
+	@SuppressWarnings("deprecation")
+	private void rehideSystemBars() {
+		if (isDestroyed() || !hasWindowFocus()) {
+			// onWindowFocusChanged applies them when we get focus back.
+			return;
+		}
+		// Hidden again since (by a focus change, or our own clear-and-set below).
+		if (hiddenBarsShown() == 0) {
+			return;
+		}
+		rehideAttempts++;
+		View decorView = getWindow().getDecorView();
+		int hideFlags = (navigationBarsHidden ? View.SYSTEM_UI_FLAG_HIDE_NAVIGATION : 0) | (statusBarsHidden ? View.SYSTEM_UI_FLAG_FULLSCREEN : 0);
+		int flags = decorView.getSystemUiVisibility();
+		if ((flags & hideFlags) == hideFlags) {
+			// Our flags still say hidden, so setting them again wouldn't reach the window manager (the view only
+			// reports changes). Clear them, and set them again after the next layout.
+			decorView.setSystemUiVisibility(flags & ~hideFlags);
+			decorView.postDelayed(updateSystemUiVisibilityRunnable, 100);
+			return;
+		}
+		updateSystemUiVisibility();
+	}
+
+	// Makes this the activity that owns the native side.
+	private void takeOver() {
+		activityNumber = ++activityCounter;
+		PpssppActivity previous = currentActivity.get();
+		currentActivity = new WeakReference<>(this);
+		if (previous == null) {
+			Log.i(TAG, "Activity #" + activityNumber + " created" + (initialized ? ", adopting the native side left running" : ""));
+		} else if (previous.isDestroyed()) {
+			Log.i(TAG, "Activity #" + activityNumber + " replaces #" + previous.activityNumber + ", which is destroyed");
+		} else {
+			// The finish() and quick relaunch case. Fine, but the old one's lifecycle calls from here on are worth seeing.
+			Log.w(TAG, "Activity #" + activityNumber + " replaces #" + previous.activityNumber + ", which is still alive (finishing: " + previous.isFinishing() + ")");
+		}
+	}
+
+	private boolean isCurrent() {
+		return currentActivity.get() == this;
+	}
+
+	// True if this activity owns the native side, otherwise logs that it skipped what.
+	private boolean checkCurrent(String what) {
+		if (isCurrent()) {
+			return true;
+		}
+		PpssppActivity current = currentActivity.get();
+		Log.w(TAG, "Activity #" + activityNumber + ": skipping " + what + ", " + (current != null ? "#" + current.activityNumber : "no activity") + " owns the native side now");
+		return false;
+	}
+
+	// Starts the native render loop thread, which owns the graphics context and its surface.
+	public native boolean runRenderLoop(Surface surface);
 	// Tells the render loop thread to exit, so we can restart it.
-	public native void requestExitVulkanRenderLoop();
+	public native void requestExitRenderLoop();
 
 	@Override
 	public void onCreate(Bundle savedInstanceState) {
 		super.onCreate(savedInstanceState);
 
+		if (BuildConfig.DEBUG) {
+			// Logs unclosed streams/cursors, unregistered receivers and leaked activities (tag StrictMode).
+			StrictMode.VmPolicy.Builder vmPolicy = new StrictMode.VmPolicy.Builder()
+				.detectLeakedClosableObjects()
+				.detectLeakedRegistrationObjects()
+				.detectLeakedSqlLiteObjects()
+				.detectActivityLeaks()
+				.penaltyLog();
+			if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+				vmPolicy.detectContentUriWithoutPermission();
+			}
+			StrictMode.setVmPolicy(vmPolicy.build());
+		}
+
 		if (m_hasNoNativeBinary) {
+			// Nothing else gets set up, so everything else that Android calls has to check for this too
+			// or we'll crash before the user gets to read the message.
 			AlertDialog.Builder builder = new AlertDialog.Builder(this);
 			builder.setMessage("The native part of PPSSPP for ABI " + Build.CPU_ABI + " is missing. Try downloading an official build?")
 				.setTitle("Error starting PPSSPP")
@@ -659,7 +833,10 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			return;
 		}
 
+		takeOver();
+
 		WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+		watchSystemBarsLegacy();
 
 		// In case app launched from homescreen shortcut, get shortcut parameter
 		// using Intent extra string. Intent extra will be null if launch normal
@@ -669,6 +846,8 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			Log.i(TAG, "Found Shortcut Parameter in data, passing on: " + shortcutParam);
 			setShortcutParam(shortcutParam);
 		}
+		// So its file grant is kept (see ContentUri.manageUriGrants).
+		ContentUri.queueShortcutUri(this, getIntent().getStringExtra(SHORTCUT_EXTRA_KEY));
 
 		String achievementsHostOverride = AchievementsHostOverrideReceiver.getAchievementsHostOverride(this);
 		if (achievementsHostOverride != null && !achievementsHostOverride.isEmpty()) {
@@ -676,12 +855,24 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			Log.i(TAG, "Found achievements host override");
 		}
 
-		lifeCycle.onCreate();
+		Log.i(TAG, "onCreate begin");
 
-		mSensorManager = (SensorManager)getSystemService(Activity.SENSOR_SERVICE);
-		mAccelerometer = mSensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+		sensorThread = new HandlerThread("Sensors");
+		sensorThread.start();
+		sensorHandler = new Handler(sensorThread.getLooper());
+		sensorHandler.post(() -> {
+			mSensorManager = (SensorManager)getSystemService(Activity.SENSOR_SERVICE);
+			if (mSensorManager == null) {
+				return;
+			}
+			mAccelerometer = mSensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+			mGyroscope = mSensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+			String sensors = (mAccelerometer != null ? "1" : "0") + ":" + (mGyroscope != null ? "1" : "0");
+			Log.i(TAG, "Sensors (accelerometer:gyro): " + sensors);
+			NativeApp.sendMessageFromJava("sensors", sensors);
+		});
 
-		sizeManager = new SizeManager(this);
+		surfaceManager = new NativeSurfaceManager(this);
 		TextRenderer.init(this);
 		shuttingDown = false;
 		registerCallbacks();
@@ -689,16 +880,18 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		// This calls NativeApp.setDisplayParameters. Make sure that's done early in order
 		// to be able to set defaults when loading config for the first time. Like figuring out
 		// whether to start at 1x or 2x.
-		sizeManager.updateDisplayMeasurements();
+		surfaceManager.updateDisplayMeasurements();
 
+		initActivityServices();
+
+		// On the first run, the shortcut parameter is passed to NativeApp.init in here.
+		final boolean firstRun = !initialized;
 		if (!initialized) {
 			Initialize();
 			initialized = true;
 		}
 
-		if (mPowerSaveModeReceiver == null) {
-			mPowerSaveModeReceiver = new PowerSaveModeReceiver(this);
-		}
+		PowerSaveModeReceiver.register(this);
 
 		// OK, config should be initialized, we can query for screen rotation.
 		updateScreenRotation("onCreate");
@@ -709,53 +902,19 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		updateAudioFocus(this.audioManager, this.audioFocusChangeListener);
 		NativeApp.audioInit();
 
-		if (javaGL) {
-			mGLSurfaceView = new NativeGLSurfaceView(this);
-			nativeRenderer = new NativeRenderer();
-			mGLSurfaceView.setEGLContextClientVersion(isVRDevice() ? 3 : 2);
+		updateSystemUiVisibility();
 
-			sizeManager.setSurfaceView(mGLSurfaceView);
-			setInsetsListener(mGLSurfaceView);
+		mSurfaceView = new NativeSurfaceView(this);
+		surfaceManager.setSurfaceView(mSurfaceView);
+		setInsetsListener(mSurfaceView);
+		setContentView(mSurfaceView);
 
-			// Setup the GLSurface and ask android for the correct
-			// Number of bits for r, g, b, a, depth and stencil components
-			// The PSP only has 16-bit Z so that should be enough.
-			// Might want to change this for other apps (24-bit might be useful).
-			// Actually, we might be able to do without both stencil and depth in
-			// the back buffer, but that would kill non-buffered rendering.
+		// The render loop thread will be started once we get a surface.
 
-			// It appears some gingerbread devices blow up if you use a config chooser at all ???? (Xperia Play)
-			//if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.HONEYCOMB) {
-
-			// On some (especially older devices), things blow up later (EGL_BAD_MATCH) if we don't set
-			// the format here, if we specify that we want destination alpha in the config chooser, which we do.
-			// http://grokbase.com/t/gg/android-developers/11bj40jm4w/fall-back
-
-			// Tried to mess around with config choosers (NativeEGLConfigChooser) here but fail completely on Xperia Play.
-
-			// Then I tried to require 8888/16/8 but that backfired too, does not work on Mali 450 which is
-			// used in popular TVs and boxes like Mi Box. So we'll just get what we get, I guess...
-
-			// if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.ICE_CREAM_SANDWICH && !Build.MANUFACTURER.equals("Amazon")) {
-			// mGLSurfaceView.setEGLConfigChooser(8, 8, 8, 8, 16, 8);
-			// }
-
-			mGLSurfaceView.setRenderer(nativeRenderer);
-			setContentView(mGLSurfaceView);
-		} else {
-			updateSystemUiVisibility();
-
-			mSurfaceView = new NativeSurfaceView(this);
-			sizeManager.setSurfaceView(mSurfaceView);
-			setInsetsListener(mSurfaceView);
-			setContentView(mSurfaceView);
-
-			// render loop thread will be started once we get a surface.
-		}
-
-		if (shortcutParam != null && !shortcutParam.isEmpty()) {
+		// A recreate (savedInstanceState set) gets the same intent back, which was already acted on.
+		if (!firstRun && savedInstanceState == null && shortcutParam != null && !shortcutParam.isEmpty()) {
+			// The native side is already up, so it didn't see this through NativeApp.init.
 			Log.i(TAG, "Got shortcutParam in onCreate on secondary run: " + shortcutParam);
-			// Make sure we only send it once.
 			NativeApp.sendMessageFromJava("shortcutParam", shortcutParam);
 		}
 
@@ -794,7 +953,7 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 					}
 
 					for (InputDeviceState input : inputPlayers) {
-						if (input.getDevice() == device) {
+						if (input.getDevice().getId() == deviceId) {
 							Log.i(TAG, "Unexpected: Device already registered");
 							return;
 						}
@@ -816,9 +975,8 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 						if (state.getDevice().getId() == deviceId) {
 							Log.i(TAG, "Input device removed: " + state.getDevice().getName());
 
-							// Notify Native layer that this specific device is gone
-							// This is important so the C++ side can clear button states
-							NativeApp.sendMessageFromJava("inputDeviceDisconnectedID", String.valueOf(state.getDeviceId()));
+							// Notifies the native side, and releases whatever the device was holding down.
+							state.Disconnect();
 							inputPlayers.remove(i);
 							break;
 						}
@@ -839,6 +997,12 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 	public void onWindowFocusChanged(boolean hasFocus) {
 		Log.i(TAG, "onWindowFocusChanged");
 		super.onWindowFocusChanged(hasFocus);
+		if (m_hasNoNativeBinary) {
+			return;
+		}
+		if (hasFocus) {
+			rehideAttempts = 0;
+		}
 		updateSustainedPerformanceMode();
 		updateSystemUiVisibility();
 	}
@@ -888,162 +1052,442 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		}
 		DisplayCutoutCompat cutout = insetCompat.getDisplayCutout();
 		boolean hasCameraCutout = cutout != null && !cutout.getBoundingRects().isEmpty();
-		Insets insets = insetCompat.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+		int types = WindowInsetsCompat.Type.captionBar() | WindowInsetsCompat.Type.displayCutout();
+		if (!statusBarsHidden) {
+			types |= WindowInsetsCompat.Type.statusBars();
+		}
+		if (!navigationBarsHidden) {
+			types |= WindowInsetsCompat.Type.navigationBars();
+		}
+		Insets insets = insetCompat.getInsets(types);
 		int left = insets.left;
 		int right = insets.right;
 		int top = insets.top;
 		int bottom = insets.bottom;
-		NativeApp.sendMessageFromJava("safe_insets", left + ":" + right + ":" + top + ":" + bottom + ":" + (hasCameraCutout ? 1 : 0));
+		// Where the navigation bar is when shown, which it is for a while after a swipe from the edge even when hidden.
+		Insets navBar = insetCompat.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars());
+		NativeApp.sendMessageFromJava("safe_insets", left + ":" + right + ":" + top + ":" + bottom + ":" + (hasCameraCutout ? 1 : 0)
+			+ ":" + navBar.left + ":" + navBar.right + ":" + navBar.top + ":" + navBar.bottom);
 	}
 
 	public void notifySurface(Surface surface) {
 		mSurface = surface;
 
-		if (!javaGL) {
-			if (!initialized) {
-				Log.e(TAG, "notifySurface: Saving surface, but can't start/stop threads while not initialized");
-				return;
-			}
+		if (!initialized) {
+			Log.e(TAG, "notifySurface: Saving surface, but can't start/stop threads while not initialized");
+			return;
+		}
 
-			// If we got a surface, this starts the thread. If not, it doesn't.
-			// NOTE: We do not try to join the thread here
-			if (mSurface != null) {
-				// applyFramerate is called in here.
-				Log.i(TAG, "notifySurface: got surface, starting thread.");
-				startRenderLoopThread();
-			} else {
-				Log.i(TAG, "notifySurface: Notified surface is null, not starting thread.");
-			}
-		} else if (mSurface != null) {
-			// JavaGL path.
-			// TODO: This might not be the best place to do this. Seems to cause a surface recreation
-			// unnecessarily.
-			Log.i(TAG, "notifySurface: Applying framerate.");
-			applyFrameRate(mSurface, 60.0f);
+		// If we got a surface, this starts the thread.
+		if (mSurface != null) {
+			// applyFramerate is called in here.
+			Log.i(TAG, "notifySurface: got surface, starting thread.");
+			startRenderLoopThread();
+		} else {
+			// The surface must not be touched once surfaceDestroyed returns. This is what normally stops the
+			// render loop; onStop does it too, for a stopped activity that keeps its surface.
+			Log.i(TAG, "notifySurface: Surface is gone, making sure the render thread is too.");
+			joinRenderLoopThread();
 		}
 		updateSustainedPerformanceMode();
 	}
 
+	// Shows the game on a presentation display (like a TV on HDMI), if there's one, the backend can draw
+	// to a second surface (Vulkan) and the setting says so. Otherwise Android mirrors the phone there.
+	private void updateExternalDisplay() {
+		Display display = null;
+		DisplayManager displayManager = (DisplayManager)getSystemService(Context.DISPLAY_SERVICE);
+		// The display we're on (in desktop windowing, that can be the external one). Not the device's main one.
+		int ownDisplayId = getWindowManager().getDefaultDisplay().getDisplayId();
+		Display[] presentationDisplays = displayManager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
+		if (externalDisplayWatched && "1".equals(NativeApp.queryConfig("externalDisplayOutput"))) {
+			for (Display candidate : presentationDisplays) {
+				if (candidate.getDisplayId() != ownDisplayId && whyNotATv(candidate) == null) {
+					display = candidate;
+					break;
+				}
+			}
+		}
+		describeDisplays(displayManager.getDisplays(), presentationDisplays, ownDisplayId, display);
+		if (externalDisplayPresentation != null && (display == null || !externalDisplayPresentation.isShowing() || externalDisplayPresentation.getDisplay().getDisplayId() != display.getDisplayId())) {
+			dismissExternalDisplay();
+		}
+		if (externalDisplayPresentation != null || display == null) {
+			return;
+		}
+		Log.i(TAG, "Showing the game on display " + display.getDisplayId() + " (" + display.getName() + ")");
+		ExternalDisplayPresentation presentation = new ExternalDisplayPresentation(this, display);
+		presentation.setOnDismissListener(dialog -> {
+			// Dismissed by the system, which some display changes (like a mode switch) do. Show it again if it should be.
+			if (externalDisplayPresentation == presentation) {
+				externalDisplayPresentation = null;
+				new Handler(Looper.getMainLooper()).post(this::updateExternalDisplay);
+			}
+		});
+		try {
+			presentation.show();
+			externalDisplayPresentation = presentation;
+		} catch (RuntimeException e) {
+			// InvalidDisplayException and BadTokenException, and on some Android 13 MediaTek devices, a RuntimeException
+			// ("bad array lengths") from the window manager's binder call.
+			Log.w(TAG, "Couldn't show the game on display " + display.getDisplayId() + ": " + e);
+		}
+	}
+
+	// Display.getType()'s values. It's hidden API, so reading it can fail: getDisplayType returns -1 then.
+	private static final int DISPLAY_TYPE_INTERNAL = 1;
+	private static final int DISPLAY_TYPE_EXTERNAL = 2;
+	private static final int DISPLAY_TYPE_WIFI = 3;
+	private static final int DISPLAY_TYPE_OVERLAY = 4;
+	private static final int DISPLAY_TYPE_VIRTUAL = 5;
+
+	private static int getDisplayType(Display display) {
+		try {
+			Object type = Display.class.getMethod("getType").invoke(display);
+			return type instanceof Integer ? (Integer)type : -1;
+		} catch (Exception e) {
+			return -1;
+		}
+	}
+
+	private static String displayTypeName(int type) {
+		switch (type) {
+		case 0: return "UNKNOWN";
+		case DISPLAY_TYPE_INTERNAL: return "INTERNAL";
+		case DISPLAY_TYPE_EXTERNAL: return "EXTERNAL";
+		case DISPLAY_TYPE_WIFI: return "WIFI";
+		case DISPLAY_TYPE_OVERLAY: return "OVERLAY";
+		case DISPLAY_TYPE_VIRTUAL: return "VIRTUAL";
+		case -1: return "?";
+		default: return Integer.toString(type);
+		}
+	}
+
+	// Why the game shouldn't move to this presentation display by itself, or null if it should.
+	private static String whyNotATv(Display display) {
+		int type = getDisplayType(display);
+		if (type == DISPLAY_TYPE_INTERNAL) {
+			return "built in";
+		}
+		// Made by an app or the system (screen recording, casting to an app), not a screen.
+		if (type == DISPLAY_TYPE_VIRTUAL) {
+			return "virtual";
+		}
+		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+			// A second screen that's part of the device (a dual-screen handheld's, a cover screen).
+			DeviceProductInfo info = display.getDeviceProductInfo();
+			if (info != null && info.getConnectionToSinkType() == DeviceProductInfo.CONNECTION_TO_SINK_BUILT_IN) {
+				return "built in";
+			}
+			// A TV or monitor on a cable has product info, from its EDID. Wireless and simulated displays have none.
+			if (info == null && type != DISPLAY_TYPE_WIFI && type != DISPLAY_TYPE_OVERLAY) {
+				return "no product info";
+			}
+		}
+		// A 4:3 or squarer display is a handheld's second screen. TVs and monitors are 16:9 or 16:10.
+		DisplayMetrics metrics = new DisplayMetrics();
+		display.getRealMetrics(metrics);
+		int longSide = Math.max(metrics.widthPixels, metrics.heightPixels);
+		int shortSide = Math.min(metrics.widthPixels, metrics.heightPixels);
+		if (shortSide <= 0 || (float)longSide / (float)shortSide < 1.5f) {
+			return "too square for a TV";
+		}
+		// Last, so the log says if a rule above catches it.
+		if (isExternalDisplayBlocked()) {
+			return "blocked on this device";
+		}
+		return null;
+	}
+
+	// Devices that report presentation displays that aren't TVs. AYN's handhelds: the Thor's second screen, and
+	// one on the Odin 2 Max, which has no second screen (#23311). The setting is hidden on these.
+	private static boolean isExternalDisplayBlocked() {
+		return "AYN".equalsIgnoreCase(Build.MANUFACTURER);
+	}
+
+	// One line per display, for System Information and the log, with what we made of it.
+	private void describeDisplays(Display[] displays, Display[] presentationDisplays, int ownDisplayId, Display chosen) {
+		StringBuilder sb = new StringBuilder();
+		for (Display d : displays) {
+			DisplayMetrics metrics = new DisplayMetrics();
+			d.getRealMetrics(metrics);
+			sb.append('#').append(d.getDisplayId()).append(" \"").append(d.getName()).append("\" ");
+			sb.append(metrics.widthPixels).append('x').append(metrics.heightPixels);
+			sb.append(String.format(Locale.ROOT, " %.2fHz", d.getRefreshRate()));
+			sb.append(" type=").append(displayTypeName(getDisplayType(d)));
+			sb.append(String.format(Locale.ROOT, " flags=0x%x", d.getFlags()));
+			if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+				DeviceProductInfo info = d.getDeviceProductInfo();
+				if (info == null) {
+					sb.append(" product=none");
+				} else {
+					sb.append(" product=\"").append(info.getName()).append("\" pnp=").append(info.getManufacturerPnpId());
+					sb.append(" sink=").append(info.getConnectionToSinkType());
+				}
+			}
+			boolean presentation = false;
+			for (Display p : presentationDisplays) {
+				if (p.getDisplayId() == d.getDisplayId()) {
+					presentation = true;
+					break;
+				}
+			}
+			sb.append(": ");
+			if (d.getDisplayId() == ownDisplayId) {
+				sb.append("ours");
+			} else if (!presentation) {
+				sb.append("not a presentation display");
+			} else if (chosen != null && chosen.getDisplayId() == d.getDisplayId()) {
+				sb.append("game shown here");
+			} else {
+				String why = whyNotATv(d);
+				sb.append(why != null ? "skipped, " + why : "would get the game");
+			}
+			sb.append('\n');
+		}
+		String description = sb.toString();
+		if (!description.equals(lastDisplayDescription)) {
+			lastDisplayDescription = description;
+			Log.i(TAG, "Displays:\n" + description);
+			NativeApp.setDisplayList(description);
+		}
+	}
+
+	private void dismissExternalDisplay() {
+		// Cleared first, so its dismiss listener knows it was us.
+		ExternalDisplayPresentation presentation = externalDisplayPresentation;
+		externalDisplayPresentation = null;
+		if (presentation != null) {
+			presentation.dismiss();
+		}
+	}
+
 	// The render loop thread (EmuThread) is now spawned from the native side.
-	protected synchronized void startRenderLoopThread() {
-		if (javaGL) {
-			Log.e(TAG, "JavaGL mode - should not get into startRenderLoopThread.");
-			return;
-		}
-		if (mSurface == null) {
-			Log.w(TAG, "startRenderLoopThread - not starting thread, needs surface");
-			return;
-		}
+	protected void startRenderLoopThread() {
+		synchronized (PpssppActivity.class) {
+			if (mSurface == null) {
+				Log.i(TAG, "Activity #" + activityNumber + ": not starting the render loop yet, no surface");
+				return;
+			}
+			if (!checkCurrent("starting the render loop")) {
+				return;
+			}
+			if (renderLoopRunning) {
+				if (renderLoopActivity == activityNumber) {
+					Log.i(TAG, "Activity #" + activityNumber + ": render loop already running, surface changed in place");
+					return;
+				}
+				// The previous activity should have stopped it when it finished or lost its surface.
+				Log.e(TAG, "Activity #" + activityNumber + ": the render loop is still running on #" + renderLoopActivity + "'s surface. Stopping it first.");
+				requestExitRenderLoop();
+				renderLoopRunning = false;
+			}
 
-		Log.w(TAG, "startRenderLoopThread: Starting thread");
-
-		applyFrameRate(mSurface, 60.0f);
-		runVulkanRenderLoop(mSurface);
+			Log.i(TAG, "Activity #" + activityNumber + ": starting the render loop");
+			applyFrameRate(mSurface, 60.0f);
+			renderLoopRunning = runRenderLoop(mSurface);
+			renderLoopActivity = activityNumber;
+		}
 	}
 
-	private synchronized void joinRenderLoopThread() {
-		if (javaGL) {
-			Log.e(TAG, "JavaGL - should not get into joinRenderLoopThread.");
-			return;
+	// Stops the render loop if it's running on this activity's surface. Waits until the thread has exited.
+	private void joinRenderLoopThread() {
+		synchronized (PpssppActivity.class) {
+			if (!renderLoopRunning) {
+				return;
+			}
+			if (renderLoopActivity != activityNumber) {
+				// After a finish() and a quick relaunch, the old activity's surface goes away late, with the
+				// loop already running on the new one's.
+				Log.i(TAG, "Activity #" + activityNumber + ": leaving the render loop alone, it's running on #" + renderLoopActivity + "'s surface");
+				return;
+			}
+			Log.i(TAG, "Activity #" + activityNumber + ": stopping the render loop");
+			requestExitRenderLoop();
+			renderLoopRunning = false;
 		}
-
-		// This will wait until the thread has exited.
-		Log.i(TAG, "requestExitVulkanRenderLoop");
-		requestExitVulkanRenderLoop();
-	}
-
-	void setupSystemUiCallback() {
-		final View decorView = getWindow().peekDecorView();
-		if (decorView == null || decorView == navigationCallbackView) {
-			return;
-		}
-
-		sizeManager.setupSystemUiCallback(decorView);
-		navigationCallbackView = decorView;
 	}
 
 	@Override
 	protected void onDestroy() {
 		super.onDestroy();
-		lifeCycle.onDestroy();
-
-		if (javaGL) {
-			nativeRenderer = null;
-			mGLSurfaceView = null;
-		} else {
-			mSurfaceView = null;
-			mSurface = null;
+		if (m_hasNoNativeBinary) {
+			return;
 		}
+		Log.i(TAG, "onDestroy begin");
 
-		mSensorManager = null;
-		mAccelerometer = null;
+		View decorView = getWindow().getDecorView();
+		decorView.removeCallbacks(rehideSystemBars);
+		decorView.removeCallbacks(updateSystemUiVisibilityRunnable);
+
+		mSurfaceView = null;
+		mSurface = null;
+
+		if (sensorThread != null) {
+			// After the unregister that onStop posted.
+			sensorThread.quitSafely();
+			sensorThread = null;
+			sensorHandler = null;
+		}
 
 		// Probably vain attempt to help the garbage collector...
 		audioFocusChangeListener = null;
 		audioManager = null;
 
-		sizeManager.setSurfaceView(null);
-		if (mPowerSaveModeReceiver != null) {
-			mPowerSaveModeReceiver.destroy(this);
-			mPowerSaveModeReceiver = null;
+		surfaceManager.setSurfaceView(null);
+		// Otherwise its window leaks, and its request is never answered. Dismissing answers it as cancelled.
+		for (AlertDialog dlg : new ArrayList<>(inputDialogs)) {
+			dlg.dismiss();
 		}
+		inputDialogs.clear();
 
-		// TODO: Can we ensure that the GL thread has stopped rendering here?
-		// I've seen crashes that seem to indicate that sometimes it hasn't...
-		NativeApp.audioShutdown();
-		if (shuttingDown) {
-			Log.i(TAG, "in onDestroy, shutting down. Calling NativeApp.shutdown().");
-			NativeApp.shutdown();
-			unregisterCallbacks();
-			initialized = false;
-		} else {
-			Log.i(TAG, "in onDestroy, but not shutting down.");
+		// After finish(), Android is free to deliver onDestroy late, after it has already created and resumed a
+		// new activity if the user was quick to relaunch. That one found initialized still set and adopted the
+		// native state, so shutting down here would pull the audio and the graphics context out from under it.
+		// (recreate() is not affected, it destroys the old activity before creating the new one.)
+		if (checkCurrent("shutting down audio and the native side in onDestroy")) {
+			if (shuttingDown) {
+				// TODO: Can we ensure that the GL thread has stopped rendering here?
+				// I've seen crashes that seem to indicate that sometimes it hasn't...
+				// Only now, since the audio state holds the microphone's, which the next activity needs
+				// while the native side (and the game using the mic) keeps running.
+				NativeApp.audioShutdown();
+				Log.i(TAG, "in onDestroy, shutting down. Calling NativeApp.shutdown().");
+				NativeApp.shutdown();
+				unregisterCallbacks();
+				initialized = false;
+			} else if (!isChangingConfigurations()) {
+				// Backed out of, or destroyed by the system, with the native side left running for the next
+				// activity. Until that one registers, the native side mustn't keep this one alive or call it.
+				Log.i(TAG, "in onDestroy, but not shutting down. Letting go of the activity.");
+				unregisterCallbacks();
+			} else {
+				Log.i(TAG, "in onDestroy, but not shutting down.");
+			}
 		}
-		navigationCallbackView = null;
-
-		// Really ugly workaround for VR issues when PPSSPP restarts
-		if (isVRDevice()) {
+		// Really ugly workaround for VR issues when PPSSPP restarts. A graphics restart is fine, since the
+		// native shutdown takes OpenXR down too and the new activity sets it up again.
+		if (isVRDevice() && !restarting) {
+			// onStop only asked for the streams to close. Wait for that, or exit's static destructors can run under it.
+			if (initialized) {
+				NativeApp.audioShutdown();
+			}
 			System.exit(0);
 		}
 		Log.i(TAG, "onDestroy end");
 	}
 
+	// Emulation, audio and input follow visibility (onStart/onStop) rather than focus (onPause/onResume): a
+	// permission dialog on top, or the other app of a split screen having focus, leaves the game on screen,
+	// and it should keep running and playing. The render loop is really owned by the surface (notifySurface),
+	// which normally goes away with the visibility anyway.
 	@Override
 	protected void onStart() {
 		super.onStart();
-		lifeCycle.onStart();
+		if (m_hasNoNativeBinary) {
+			return;
+		}
+		Log.i(TAG, "onStart begin");
+
+		// A replaced activity shouldn't be started again, but if it is, the native side isn't its to resume.
+		if (checkCurrent("resuming audio and location in onStart")) {
+			if (mLocationHelper != null) {
+				mLocationHelper.resume();
+			}
+			NativeApp.resume();
+		}
+		updateAudioFocus(this.audioManager, this.audioFocusChangeListener);
+		if (sensorHandler != null) {
+			final Handler handler = sensorHandler;
+			handler.post(() -> {
+				if (mAccelerometer != null) {
+					mSensorManager.registerListener(this, mAccelerometer, SensorManager.SENSOR_DELAY_GAME, handler);
+				}
+				if (mGyroscope != null) {
+					mSensorManager.registerListener(this, mGyroscope, SensorManager.SENSOR_DELAY_GAME, handler);
+				}
+			});
+		}
+
+		InputManager inputManager = (InputManager)getSystemService(Context.INPUT_SERVICE);
+		inputManager.registerInputDeviceListener(inputDeviceListener, null);
+
+		if (checkCurrent("showing the game on a second display")) {
+			// For the message on the TV while we're in the menus, "In menus on <the name>".
+			if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+				NativeApp.setDeviceName(Settings.Global.getString(getContentResolver(), Settings.Global.DEVICE_NAME));
+			}
+			DisplayManager displayManager = (DisplayManager)getSystemService(Context.DISPLAY_SERVICE);
+			displayManager.registerDisplayListener(displayListener, null);
+			externalDisplayWatched = true;
+			updateExternalDisplay();
+		}
+
+		// In case the surface outlived the stop. Otherwise this waits for surfaceCreated.
+		startRenderLoopThread();
+		Log.i(TAG, "onStart end");
 	}
 
 	@Override
 	protected void onStop() {
 		super.onStop();
-		lifeCycle.onStop();
+		if (m_hasNoNativeBinary) {
+			return;
+		}
+		Log.i(TAG, "onStop begin");
+
+		InputManager inputManager = (InputManager)getSystemService(Context.INPUT_SERVICE);
+		inputManager.unregisterInputDeviceListener(inputDeviceListener);
+
+		// Before the render thread stops, so it can let go of the second display's surface.
+		DisplayManager displayManager = (DisplayManager)getSystemService(Context.DISPLAY_SERVICE);
+		displayManager.unregisterDisplayListener(displayListener);
+		externalDisplayWatched = false;
+		dismissExternalDisplay();
+
+		// Normally surfaceDestroyed has done this already, but not every device destroys the surface of a
+		// stopped activity, and an invisible game shouldn't keep running.
+		joinRenderLoopThread();
+
+		if (sensorHandler != null) {
+			sensorHandler.post(() -> {
+				if (mSensorManager != null) {
+					mSensorManager.unregisterListener(this);
+				}
+			});
+		}
+		loseAudioFocus(this.audioManager, this.audioFocusChangeListener);
+
+		if (mSurfaceView != null) {
+			mSurfaceView.onActivityStopped();
+		}
+
+		// After a finish() and a quick relaunch, this comes after the new activity's onStart, and the audio and
+		// the location updates are its now.
+		if (checkCurrent("pausing audio and location in onStop")) {
+			Log.i(TAG, "Calling NativeApp.pause...");
+			NativeApp.pause();
+			if (mLocationHelper != null) {
+				mLocationHelper.pause();
+			}
+		}
+		Log.i(TAG, "onStop end");
 	}
 
 	@Override
 	protected void onPause() {
 		super.onPause();
-		lifeCycle.onPause();
-
-		InputManager inputManager = (InputManager)getSystemService(Context.INPUT_SERVICE);
-		inputManager.unregisterInputDeviceListener(inputDeviceListener);
-
-		if (!javaGL) {
-			Log.i(TAG, "Joining render thread...");
-			joinRenderLoopThread();
-			Log.i(TAG, "Joined render thread");
-		} else if (mGLSurfaceView != null) {
-			Log.i(TAG, "mGLSurfaceView.onPause...");
-			mGLSurfaceView.onPause();
+		if (m_hasNoNativeBinary) {
+			return;
 		}
-
-		Log.i(TAG, "mSensorManager.unregisterListener...");
-		mSensorManager.unregisterListener(this);
-
-		loseAudioFocus(this.audioManager, this.audioFocusChangeListener);
-		sizeManager.onPause();
-		Log.i(TAG, "Calling NativeApp.pause...");
-		NativeApp.pause();
+		Log.i(TAG, "onPause begin");
+		if (isFinishing()) {
+			// Gone for good. A quick relaunch creates the next activity before this one's onStop, and the
+			// render thread has to be free for it by then.
+			Log.i(TAG, "Finishing, joining render thread...");
+			joinRenderLoopThread();
+		}
+		// The camera goes to whichever app has focus.
 		if (mCameraHelper != null) {
 			Log.i(TAG, "Calling mCameraHelper.pause");
 			mCameraHelper.pause();
@@ -1054,10 +1498,12 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 	@Override
 	protected void onResume() {
 		super.onResume();
-		lifeCycle.onResume();
+		if (m_hasNoNativeBinary) {
+			return;
+		}
+		Log.i(TAG, "onResume begin");
 
 		updateSustainedPerformanceMode();
-		sizeManager.onResume();
 		updateSystemUiVisibility();
 
 		// OK, config should be initialized, we can query for screen rotation.
@@ -1065,21 +1511,6 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 
 		if (mCameraHelper != null) {
 			mCameraHelper.resume();
-		}
-
-		updateAudioFocus(this.audioManager, this.audioFocusChangeListener);
-		NativeApp.resume();
-		mSensorManager.registerListener(this, mAccelerometer, SensorManager.SENSOR_DELAY_GAME);
-
-		InputManager inputManager =
-			(InputManager)getSystemService(Context.INPUT_SERVICE);
-		inputManager.registerInputDeviceListener(inputDeviceListener, null);
-
-		if (!javaGL) {
-			// Restart the render loop.
-			startRenderLoopThread();
-		} else if (mGLSurfaceView != null) {
-			mGLSurfaceView.onResume();
 		}
 		Log.i(TAG, "onResume end");
 	}
@@ -1090,26 +1521,30 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 
 	@Override
 	public void onSensorChanged(SensorEvent event) {
-		if (event.sensor.getType() != Sensor.TYPE_ACCELEROMETER) {
-			return;
+		switch (event.sensor.getType()) {
+		case Sensor.TYPE_ACCELEROMETER:
+			NativeApp.accelerometer(event.values[0], event.values[1], event.values[2]);
+			break;
+		case Sensor.TYPE_GYROSCOPE:
+			NativeApp.gyroscope(event.values[0], event.values[1], event.values[2], event.timestamp);
+			break;
 		}
-		// Can also look at event.timestamp for accuracy magic
-		NativeApp.accelerometer(event.values[0], event.values[1], event.values[2]);
-	}
-
-	@Override
-	public void onAttachedToWindow() {
-		Log.i(TAG, "onAttachedToWindow");
-		super.onAttachedToWindow();
-		setupSystemUiCallback();
 	}
 
 	@Override
 	public void onConfigurationChanged(@NonNull Configuration newConfig) {
 		super.onConfigurationChanged(newConfig);
-		Log.i(TAG, "onConfigurationChanged");
-		updateSystemUiVisibility();
-		sizeManager.updateDpi((float)newConfig.densityDpi);
+		Log.i(TAG, "onConfigurationChanged: orientation=" + newConfig.orientation + " density=" + newConfig.densityDpi
+			+ " screen=" + newConfig.screenWidthDp + "x" + newConfig.screenHeightDp + "dp");
+		if (m_hasNoNativeBinary) {
+			return;
+		}
+		// The surface size change that comes with it is what actually updates the native side.
+		// This re-measures the display, so the density check below sees the new value.
+		rehideAttempts = 0;
+		updateSystemUiVisibility(newConfig.orientation);
+		// A density change doesn't resize the surface, so it needs separate handling.
+		surfaceManager.densityChanged();
 	}
 
 	@Override
@@ -1117,7 +1552,11 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		// onConfigurationChanged not called on multi-window change
 		Log.i(TAG, "onMultiWindowModeChanged: isInMultiWindowMode = " + isInMultiWindowMode);
 		super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig);
-		sizeManager.checkDisplayMeasurements();
+		if (m_hasNoNativeBinary) {
+			return;
+		}
+		// Also re-measures the display.
+		updateSystemUiVisibility(newConfig.orientation);
 	}
 
 	// keep this static so we can call this even if we don't
@@ -1127,23 +1566,28 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			// Not supported on this device, we logged in init.
 			return;
 		}
+		// Each request and abandon is a binder call to the audio service, which has been slow enough to ANR, so only
+		// make them when the state changes.
 		if (NativeApp.queryConfig("audioMixWithOthers").equals("0")) {
 			// Shouldn't mix with others - take over.
-			Log.i(TAG, "Taking audio focus");
-			audioManager.requestAudioFocus(focusChangeListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+			if (!focusChangeListener.requested) {
+				Log.i(TAG, "Taking audio focus");
+				audioManager.requestAudioFocus(focusChangeListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+				focusChangeListener.requested = true;
+			}
 		} else {
 			// Mix with others - abandon focus so we don't kick others out.
-			Log.i(TAG, "Abandoning audio focus");
-			audioManager.abandonAudioFocus(focusChangeListener);
+			loseAudioFocus(audioManager, focusChangeListener);
 		}
 	}
 
 	// keep this static so we can call this even if we don't
 	// instantiate NativeAudioPlayer
 	public static void loseAudioFocus(AudioManager audioManager, AudioFocusChangeListener focusChangeListener) {
-		if (audioManager != null) {
+		if (audioManager != null && focusChangeListener != null && focusChangeListener.requested) {
 			Log.i(TAG, "Abandoning audio focus");
 			audioManager.abandonAudioFocus(focusChangeListener);
+			focusChangeListener.requested = false;
 		}
 	}
 
@@ -1153,8 +1597,11 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			return null;
 		}
 
+		// Match by ID - InputDevice objects get replaced after device configuration changes, so after one of
+		// those, comparing references would register the same device again.
+		final int id = device.getId();
 		for (InputDeviceState input : inputPlayers) {
-			if (input.getDevice() == device) {
+			if (input.getDevice().getId() == id) {
 				return input;
 			}
 		}
@@ -1168,8 +1615,14 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 
 	protected String getInputDeviceDebugString() {
 		StringBuilder buffer = new StringBuilder();
-		for (InputDeviceState input : inputPlayers) {
-			buffer.append(input.getDebugString());
+		// Called from the render thread, while the UI thread can add and remove devices. A debug string
+		// isn't worth locking every input event for, and an exception escaping to native kills the app.
+		try {
+			for (InputDeviceState input : inputPlayers) {
+				buffer.append(input.getDebugString());
+			}
+		} catch (RuntimeException e) {
+			return "(devices changing)";
 		}
 		if (buffer.length() == 0) {
 			return "(no devices)";
@@ -1181,6 +1634,9 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 	// distinguish devices.
 	@Override
 	public boolean dispatchKeyEvent(KeyEvent event) {
+		if (m_hasNoNativeBinary) {
+			return super.dispatchKeyEvent(event);
+		}
 		// Log.d(TAG, "key event source: " + event.getSource());
 		if (NativeApp.isFromSource(event, InputDevice.SOURCE_MOUSE)) {
 			Log.i(TAG, "Forwarding key event from mouse: " + event.getKeyCode() + " useModernB2: " + useModernMouseEventsB2);
@@ -1269,6 +1725,9 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 
 	@Override
 	public boolean onGenericMotionEvent(MotionEvent event) {
+		if (m_hasNoNativeBinary) {
+			return super.onGenericMotionEvent(event);
+		}
 		if (InputDeviceState.inputSourceIsJoystick(event.getSource())) {
 			InputDeviceState state = getInputDeviceState(event);
 			if (state == null) {
@@ -1332,6 +1791,9 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 	@SuppressLint("NewApi")
 	@Override
 	public boolean onKeyDown(int keyCode, KeyEvent event) {
+		if (m_hasNoNativeBinary) {
+			return super.onKeyDown(keyCode, event);
+		}
 		// Eat these keys, to avoid accidental exits / other screwups.
 		// Maybe there's even more we need to eat on tablets?
 		boolean repeat = event.getRepeatCount() > 0;
@@ -1369,6 +1831,9 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 	@SuppressLint("NewApi")
 	@Override
 	public boolean onKeyUp(int keyCode, KeyEvent event) {
+		if (m_hasNoNativeBinary) {
+			return super.onKeyUp(keyCode, event);
+		}
 		switch (keyCode) {
 			case KeyEvent.KEYCODE_BACK:
 				if (event.isAltPressed()) {
@@ -1409,48 +1874,132 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		return new AlertDialog.Builder(this);
 	}
 
+	// The input box's contents. A phone in landscape has room for little more than one row above the keyboard,
+	// so there everything goes side by side: title, text field, buttons. Otherwise it's laid out like a normal dialog.
+	private static class InputBoxLayout extends LinearLayout {
+		final TextView title;
+		final EditText input;
+		final LinearLayout buttons;
+		final Button cancel;
+		final Button ok;
+
+		InputBoxLayout(Context context) {
+			super(context);
+			title = new TextView(context);
+			title.setSingleLine();
+			title.setEllipsize(TextUtils.TruncateAt.END);
+			input = new EditText(context);
+			input.setSingleLine();
+			cancel = new Button(context, null, android.R.attr.buttonBarButtonStyle);
+			ok = new Button(context, null, android.R.attr.buttonBarButtonStyle);
+			buttons = new LinearLayout(context);
+			buttons.addView(cancel, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+			buttons.addView(ok, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+			addView(title);
+			addView(input);
+			addView(buttons);
+			arrange(getResources().getConfiguration());
+		}
+
+		@Override
+		protected void onConfigurationChanged(Configuration newConfig) {
+			super.onConfigurationChanged(newConfig);
+			arrange(newConfig);
+		}
+
+		private int dp(int value) {
+			return Math.round(value * getResources().getDisplayMetrics().density);
+		}
+
+		private void arrange(Configuration config) {
+			boolean oneRow = config.screenHeightDp < 480;
+			LayoutParams titleParams, inputParams, buttonParams;
+			if (oneRow) {
+				setOrientation(HORIZONTAL);
+				setGravity(Gravity.CENTER_VERTICAL);
+				setPadding(dp(16), dp(4), dp(8), dp(4));
+				title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+				title.setMaxWidth(dp(160));
+				input.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+				titleParams = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+				titleParams.setMarginEnd(dp(8));
+				inputParams = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.0f);
+				buttonParams = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+			} else {
+				setOrientation(VERTICAL);
+				setGravity(Gravity.NO_GRAVITY);
+				setPadding(dp(20), dp(16), dp(20), dp(4));
+				title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+				title.setMaxWidth(Integer.MAX_VALUE);
+				input.setGravity(Gravity.CENTER);
+				titleParams = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+				inputParams = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+				inputParams.topMargin = dp(8);
+				buttonParams = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+				buttonParams.gravity = Gravity.END;
+			}
+			title.setLayoutParams(titleParams);
+			input.setLayoutParams(inputParams);
+			buttons.setLayoutParams(buttonParams);
+		}
+	}
+
 	// The return value is sent to C++ via requestID.
-	public void inputBox(final int requestId, final String title, String defaultText, String defaultAction) {
-		final FrameLayout fl = new FrameLayout(this);
-		final EditText input = new EditText(this);
-		input.setGravity(Gravity.CENTER);
+	public void inputBox(final int requestId, final String title, String defaultText, boolean passwordMasking, String defaultAction) {
+		AlertDialog.Builder builder = createDialogBuilder();
+		// The title and buttons are ours: the dialog's own take more height than a phone in landscape has left
+		// above the keyboard, which squeezed the text field out of sight.
+		final InputBoxLayout box = new InputBoxLayout(builder.getContext());
+		final EditText input = box.input;
+		box.title.setText(title);
+		box.title.setVisibility(title.isEmpty() ? View.GONE : View.VISIBLE);
+		box.ok.setText(defaultAction);
+		box.cancel.setText("Cancel");
 
-		FrameLayout.LayoutParams editBoxLayout = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
-		editBoxLayout.setMargins(2, 20, 2, 20);
-		fl.addView(input, editBoxLayout);
-
-		input.setInputType(InputType.TYPE_CLASS_TEXT);
-		input.setImeOptions(EditorInfo.IME_ACTION_DONE);
+		if (passwordMasking) {
+			input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+		} else {
+			input.setInputType(InputType.TYPE_CLASS_TEXT);
+		}
+		// In landscape, keyboards otherwise go fullscreen with an edit box of their own, covering the dialog.
+		input.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN);
 		input.setText(defaultText);
 		input.setFocusableInTouchMode(true);
 		input.requestFocus();
 		input.selectAll();
-		//input.setSelection(input.getText().length());
 
-		AlertDialog.Builder builder = createDialogBuilder()
-			.setView(fl)
-			.setTitle(title)
-			.setPositiveButton(defaultAction, (d, which) -> {
-				Log.i(TAG, "input box successful");
-				NativeApp.sendRequestResult(requestId, true, input.getText().toString(), 0);
-				// Dismiss happens automatically.
-			})
-			.setNegativeButton("Cancel", (d, which) -> d.cancel());
+		// Answered exactly once: OK and Done are followed by a dismiss.
+		final boolean[] answered = { false };
+		builder.setView(box);
 		builder.setOnDismissListener(	d -> {
 			Log.i(TAG, "input box dismissed");
-			// This will be ignored if we already sent a success.
-			NativeApp.sendRequestResult(requestId, false, "", 0);
-			updateSystemUiVisibility();
+			if (!answered[0]) {
+				answered[0] = true;
+				NativeApp.sendRequestResult(requestId, false, "", 0);
+			}
+			inputDialogs.remove(d);
+			// Also comes after onDestroy dismissed it.
+			if (!isDestroyed()) {
+				updateSystemUiVisibility();
+			}
 		});
 
 		AlertDialog dlg = builder.create();
-		input.setOnEditorActionListener((v, actionId, event) -> {
-			if (actionId == EditorInfo.IME_ACTION_DONE) {
-				Log.i(TAG, "input box successful via Keyboard Done");
+		final Runnable accept = () -> {
+			Log.i(TAG, "input box successful");
+			if (!answered[0]) {
+				answered[0] = true;
 				NativeApp.sendRequestResult(requestId, true, input.getText().toString(), 0);
-
-				// We must dismiss the dialog manually here
-				dlg.dismiss();
+			}
+			dlg.dismiss();
+		};
+		box.ok.setOnClickListener(v -> accept.run());
+		box.cancel.setOnClickListener(v -> dlg.cancel());
+		input.setOnEditorActionListener((v, actionId, event) -> {
+			// IME_NULL with a key event is Enter on a hardware keyboard.
+			boolean enterKey = actionId == EditorInfo.IME_NULL && event != null && event.getAction() == KeyEvent.ACTION_DOWN;
+			if (actionId == EditorInfo.IME_ACTION_DONE || enterKey) {
+				accept.run();
 				return true; // Consume the event
 			}
 			return false;
@@ -1458,18 +2007,25 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		dlg.setCancelable(true);
 		Window wnd = dlg.getWindow();
 		if (wnd != null) {
-			wnd.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+			// Moves the dialog up out of the keyboard's way.
+			wnd.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
 		}
 		try {
 			dlg.show();
+			inputDialogs.add(dlg);
 			input.requestFocus();
 		} catch (Exception e) {
 			NativeApp.reportException(e, "AlertDialog");
+			// The dismiss listener won't run, and the native side (maybe a game's OSK) waits for an answer.
+			if (!answered[0]) {
+				answered[0] = true;
+				NativeApp.sendRequestResult(requestId, false, "", 0);
+			}
 		}
 	}
 
 	public boolean processCommand(String command, String params) {
-		SurfaceView surfView = javaGL ? mGLSurfaceView : mSurfaceView;
+		SurfaceView surfView = mSurfaceView;
 		if (command.equals("launchBrowser")) {
 			// Special case for twitter
 			if (params.startsWith("https://twitter.com/#!/")) {
@@ -1560,6 +2116,30 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 				Log.e(TAG, e.toString());
 				return false;
 			}
+		} else if (command.equals("browse_file_save")) {
+			try {
+				// requestId:@:suggested filename
+				String[] param = params.split(":@:", 2);
+				int requestId = Integer.parseInt(param[0]);
+				Log.i(TAG, "browse_file_save request ID: " + requestId);
+				Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+				intent.addCategory(Intent.CATEGORY_OPENABLE);
+				// The generic type keeps the extension of the suggested name.
+				intent.setType("application/octet-stream");
+				if (param.length > 1) {
+					intent.putExtra(Intent.EXTRA_TITLE, param[1]);
+				}
+
+				Intent proxy = new Intent(this, DocumentResultProxyActivity.class);
+				proxy.putExtra("picker_intent", intent);
+				proxy.putExtra("request_id", requestId);
+				startActivity(proxy);
+				return true;
+			} catch (Exception e) {
+				NativeApp.reportException(e, params);
+				Log.e(TAG, e.toString());
+				return false;
+			}
 		} else if (command.equals("browse_folder")) {
 			try {
 				int requestId = Integer.parseInt(params);
@@ -1594,6 +2174,13 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 				Log.e(TAG, e.toString());
 				return false;
 			}
+		} else if (command.equals("share_file")) {
+			String[] parts = params.split(":@:", 2);
+			if (parts.length != 2) {
+				Log.e(TAG, "share_file: bad parameter '" + params + "'");
+				return false;
+			}
+			return shareFile(parts[1], parts[0]);
 		} else if (command.equals("toast")) {
 			Toast toast = Toast.makeText(this, params, Toast.LENGTH_LONG);
 			toast.show();
@@ -1607,15 +2194,21 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			InputMethodManager inputMethodManager = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
 			inputMethodManager.hideSoftInputFromWindow(surfView.getWindowToken(), 0);
 			return true;
+		} else if (command.equals("forceKeyboard") && mSurfaceView != null) {
+			// "on" = keep the soft keyboard up (and let it type into the game), "persist" = also bring it back after
+			// an app switch, "off" = hide it again.
+			mSurfaceView.setKeyboardForced(!params.equals("off"), params.equals("persist"));
+			return true;
 		} else if (command.equals("inputbox")) {
 			String title = "Input";
 			String defString = "";
-			String[] param = params.split(":@:", 3);
+			String[] param = params.split(":@:", 4);
 			int requestID = Integer.parseInt(param[0]);
-			if (param.length > 1 && !param[1].isEmpty())
-				title = param[1];
-			if (param.length > 2)
-				defString = param[2];
+			boolean passwordMasking = param.length > 1 && param[1].equals("1");
+			if (param.length > 2 && !param[2].isEmpty())
+				title = param[2];
+			if (param.length > 3)
+				defString = param[3];
 			// Workaround for issue #13363 to fix Split/Second game start - it requires text input
 			// but we don't support it on VR devices.
 			if (isVRDevice()) {
@@ -1623,8 +2216,9 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 				NativeApp.sendRequestResult(requestID, false, defString, 0);
 				return true;
 			}
-			Log.i(TAG, "Launching inputbox: #" + requestID + " " + title + " " + defString);
-			inputBox(requestID, title, defString, "OK");
+			// Don't log defString, it can be a password.
+			Log.i(TAG, "Launching inputbox: #" + requestID + " " + title);
+			inputBox(requestID, title, defString, passwordMasking, "OK");
 			return true;
 		} else if (command.equals("vibrate")) {
 			int milliseconds = -1;
@@ -1649,7 +2243,9 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 							surfView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
 							break;
 						case -2:
-							surfView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+							// The touch controls. KEYBOARD_TAP rather than VIRTUAL_KEY, which some phone makers
+							// silence (it's meant for the navigation bar's keys).
+							surfView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
 							break;
 						case -3:
 							surfView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
@@ -1676,6 +2272,9 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		} else if (command.equals("sustainedPerfMode")) {
 			updateSustainedPerformanceMode();
 			return true;
+		} else if (command.equals("externalDisplay")) {
+			updateExternalDisplay();
+			return true;
 		} else if (command.equals("immersive")) {
 			updateSystemUiVisibility();
 			return true;
@@ -1691,6 +2290,7 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 				overrideShortcutParam = params;
 			}
 			shuttingDown = true;
+			restarting = true;
 			recreate();
 			return true;
 		} else if (command.equals("ask_permission") && params.equals("storage")) {
@@ -1701,7 +2301,7 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			}
 			return true;
 		} else if (command.equals("ask_permission") && params.equals("local_network")) {
-			if (Build.VERSION.SDK_INT >= 35) {
+			if (Build.VERSION.SDK_INT >= 37) {
 				if (askForPermissions(permissionsForLocalNetwork, REQUEST_CODE_LOCAL_NETWORK_PERMISSION)) {
 					NativeApp.sendMessageFromJava("permission_pending", "local_network");
 				} else {
@@ -1713,6 +2313,10 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			return true;
 		} else if (command.equals("gps_command")) {
 			if (params.equals("open")) {
+				if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_LOCATION)) {
+					Log.i(TAG, "No location hardware, not starting location updates");
+					return true;
+				}
 				if (!askForPermissions(permissionsForLocation, REQUEST_CODE_LOCATION_PERMISSION)) {
 					mLocationHelper.startLocationUpdates();
 				}
@@ -1721,6 +2325,16 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			}
 			return true;
 		} else if (command.equals("infrared_command")) {
+			// Created on first use: asking the IR service about the emitter can hang, and only the
+			// games that use the IR port need it.
+			if (mInfraredHelper == null && !mInfraredHelperFailed) {
+				try {
+					mInfraredHelper = new InfraredHelper(getApplicationContext());
+				} catch (Exception e) {
+					mInfraredHelperFailed = true;
+					Log.i(TAG, "InfraredHelper exception: " + e);
+				}
+			}
 			if (mInfraredHelper == null) {
 				return false;
 			}
@@ -1757,6 +2371,18 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			return true;
 		} else if (command.equals("microphone_command")) {
 			if (params.startsWith("startRecording:")) {
+				// No point asking for permission for a microphone the device doesn't have.
+				if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_MICROPHONE)) {
+					Log.i(TAG, "No microphone, not starting recording");
+					return true;
+				}
+				// RECORD_AUDIO is only requested from Android 6 on (uses-permission-sdk-23), so older versions
+				// don't have it, and opening the input stream without it crashes in libmedia on some.
+				if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M &&
+					getPackageManager().checkPermission(Manifest.permission.RECORD_AUDIO, getPackageName()) != PackageManager.PERMISSION_GRANTED) {
+					Log.i(TAG, "No microphone permission before Android 6, not starting recording");
+					return true;
+				}
 				int sampleRate = Integer.parseInt(params.replace("startRecording:", ""));
 				NativeApp.audioRecording_SetSampleRate(sampleRate);
 				if (!askForPermissions(permissionsForMicrophone, REQUEST_CODE_MICROPHONE_PERMISSION)) {
@@ -1765,6 +2391,7 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			} else if (params.equals("stopRecording")) {
 				NativeApp.audioRecording_Stop();
 			}
+			return true;
 		} else if (command.equals("set_keep_screen_bright")) {
 			Window window = this.getWindow();
 			if (params.equals("on")) {
@@ -1811,7 +2438,40 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 			Log.w(TAG, "Unknown string command " + command);
 			return false;
 		}
-		return false;
+	}
+
+	// Offers a file to other apps through the share sheet. The receiver gets read access to this file only.
+	private boolean shareFile(String path, String mimeType) {
+		try {
+			Uri uri;
+			if (path.startsWith("content://")) {
+				// In a folder picked through the storage access framework. Our access to it can be passed on.
+				uri = Uri.parse(path);
+			} else {
+				uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", new File(path));
+			}
+			if (mimeType.isEmpty()) {
+				// Document URIs have the path encoded, so decode before looking for the extension.
+				String decoded = Uri.decode(path);
+				String extension = MimeTypeMap.getFileExtensionFromUrl(Uri.encode(decoded.substring(decoded.lastIndexOf('/') + 1)));
+				String guessed = extension.isEmpty() ? null : MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension.toLowerCase(Locale.ROOT));
+				mimeType = guessed != null ? guessed : "application/octet-stream";
+			}
+			Log.i(TAG, "Sharing " + uri + " as " + mimeType);
+			Intent send = new Intent(Intent.ACTION_SEND);
+			send.setType(mimeType);
+			send.putExtra(Intent.EXTRA_STREAM, uri);
+			// Through a chooser, the read grant only reaches the chosen app via the ClipData.
+			send.setClipData(ClipData.newRawUri("", uri));
+			send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+			startActivity(Intent.createChooser(send, null));
+			return true;
+		} catch (Exception e) {
+			// IllegalArgumentException from FileProvider: a path outside file_paths.xml.
+			Log.e(TAG, "shareFile failed for " + path + ": " + e);
+			NativeApp.reportException(e, path);
+			return false;
+		}
 	}
 
 	public static boolean isVRDevice() {
@@ -1820,13 +2480,19 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 
 	private static String parseIntent(Intent intent) {
 		Uri data = intent.getData();
+		String args = intent.getStringExtra(ARGS_EXTRA_KEY);
 		if (data != null) {
 			String path = data.toString();
 			// Do some unescaping. Not really sure why needed.
-			return "\"" + path.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+			String quotedPath = "\"" + path.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+			if (args != null) {
+				// Launchers that open the game by URI can still pass options. The path goes first, so it's the one booted.
+				Log.i(TAG, "Found args parameter in extra-data alongside the data URI: " + args);
+				return quotedPath + " " + args;
+			}
+			return quotedPath;
 		} else {
 			String param = intent.getStringExtra(SHORTCUT_EXTRA_KEY);
-			String args = intent.getStringExtra(ARGS_EXTRA_KEY);
 			if (param != null) {
 				Log.i(TAG, "Found Shortcut Parameter in extra-data: " + param);
 				return "\"" + param.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
@@ -1859,6 +2525,9 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 	@Override
 	public void onNewIntent(Intent intent) {
 		super.onNewIntent(intent);
+		if (m_hasNoNativeBinary) {
+			return;
+		}
 
 		Log.i(TAG, "onNewIntent: " + intent.toString());
 
@@ -1878,6 +2547,7 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		} else {
 			// Someone launched a shortcut while we were running....
 			setIntent(intent);
+			ContentUri.queueShortcutUri(this, intent.getStringExtra(SHORTCUT_EXTRA_KEY));
 			String value = parseIntent(intent);
 			if (value != null) {
 				// TODO: Actually send a command to the native code to launch the new game.
@@ -1888,14 +2558,43 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		}
 	}
 
+	// For commands that carry a native request ID (always first in the parameter), answers it as failed, since the
+	// native side waits for an answer.
+	private static void failRequestCommand(String command, String parameter) {
+		if (!command.equals("inputbox") && !command.equals("browse_image") && !command.startsWith("browse_file") && !command.equals("browse_folder")) {
+			return;
+		}
+		try {
+			NativeApp.sendRequestResult(Integer.parseInt(parameter.split(":@:", 2)[0]), false, "", 0);
+		} catch (NumberFormatException e) {
+			Log.e(TAG, "Bad request ID for command '" + command + "'");
+		}
+	}
+
 	// called by the C++ code through JNI. Dispatch anything we can't directly handle
 	// on the gfx thread to the UI thread.
 	@Keep
 	@SuppressWarnings("unused")
 	public void postCommand(String command, String parameter) {
 		runOnUiThread(() -> {
-			if (!processCommand(command, parameter)) {
-				Log.e(TAG, "processCommand failed: cmd: '" + command + "' param: '" + parameter + "'");
+			// Posted before this activity was destroyed, but runs after.
+			if (isDestroyed()) {
+				Log.w(TAG, "Dropping command '" + command + "' for a destroyed activity");
+				failRequestCommand(command, parameter);
+				return;
+			}
+			boolean success;
+			try {
+				success = processCommand(command, parameter);
+			} catch (Exception e) {
+				// A bad parameter, or a system service throwing (setPrimaryClip does on some devices).
+				NativeApp.reportException(e, command);
+				success = false;
+			}
+			if (!success) {
+				// Not logging the parameter, an inputbox one can contain a password.
+				Log.e(TAG, "processCommand failed: cmd: '" + command + "'");
+				failRequestCommand(command, parameter);
 			}
 		});
 	}
@@ -1961,6 +2660,8 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 		}
 	}
 
+	@Keep
+	@SuppressWarnings("unused")
 	@RequiresApi(api = Build.VERSION_CODES.R)
 	public ArrayList<String> getNativeCrashHistory(int max) {
 		ActivityManager activityManager =
@@ -2014,6 +2715,8 @@ public class PpssppActivity extends AppCompatActivity implements SensorEventList
 							// use tombstone...
 						} catch (Exception e) {
 							Log.e(TAG, e.toString());
+						} finally {
+							trace.close();
 						}
 					} else {
 						Log.e(TAG, "Trace input stream was null, ignoring. Reason: " + exitReasonToString(aei.getReason()));

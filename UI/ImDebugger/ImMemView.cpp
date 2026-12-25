@@ -11,8 +11,8 @@
 #include "ext/xxhash.h"
 #include "Common/StringUtils.h"
 #include "Common/File/FileUtil.h"
-#include "Core/Config.h"
 #include "Core/MemMap.h"
+#include "Core/MIPS/MIPS.h"
 #include "Core/Reporting.h"
 #include "Core/RetroAchievements.h"
 #include "Common/System/Display.h"
@@ -346,6 +346,9 @@ void ImMemView::ProcessKeyboardShortcuts(bool focused) {
 }
 
 void ImMemView::EditMemory(int newNibble) {
+	if (!PSP_IsInited() || !Memory::IsValidAddress(curAddress_)) {
+		return;
+	}
 	uint8_t og = Memory::ReadUnchecked_U8(curAddress_);
 	u8 out;
 	if (selectedNibble_) {
@@ -354,19 +357,25 @@ void ImMemView::EditMemory(int newNibble) {
 		out = (og & 0x0F) | (newNibble << 4);
 	}
 	Memory::WriteUnchecked_U8((u8)out, curAddress_);
+	currentMIPS->InvalidateICacheRangeDeferred(curAddress_ & ~3, 4);
 	ScrollCursor(1, GotoMode::RESET);
 }
 
 void ImMemView::CopyToByteClipboard() {
 	byteClipboard_.clear();
 	uint32_t size = selectRangeEnd_ - selectRangeStart_;
+	if (!PSP_IsInited() || !Memory::IsValidRange(curAddress_, size)) {
+		return;
+	}
 	byteClipboard_.resize(size);
 	Memory::MemcpyUnchecked(byteClipboard_.data(), curAddress_, size);
 }
 
 void ImMemView::PasteFromByteClipboard() {
-	if (editableMemory_)
+	if (editableMemory_ && PSP_IsInited() && Memory::IsValidRange(curAddress_, (u32)byteClipboard_.size())) {
 		Memory::MemcpyUnchecked(curAddress_, byteClipboard_.data(), (u32)byteClipboard_.size());
+		currentMIPS->InvalidateICacheRangeDeferred(curAddress_, (u32)byteClipboard_.size());
+	}
 }
 
 void ImMemView::toggleEditableMemory(bool toggle) {
@@ -381,13 +390,14 @@ void ImMemView::onChar(int c) {
 		return;
 	}
 
-	if (!Memory::IsValidAddress(curAddress_)) {
+	if (!PSP_IsInited() || !Memory::IsValidAddress(curAddress_)) {
 		ScrollCursor(1, GotoMode::RESET);
 		return;
 	}
 
 	if (asciiSelected_) {
 		Memory::WriteUnchecked_U8((u8)c, curAddress_);
+		currentMIPS->InvalidateICacheRangeDeferred(curAddress_ & ~3, 4);
 		ScrollCursor(1, GotoMode::RESET);
 	} else {
 		c = tolower(c);
@@ -403,6 +413,7 @@ void ImMemView::onChar(int c) {
 			oldValue &= ~(0xF << shiftAmount);
 			u8 newValue = oldValue | (inputValue << shiftAmount);
 			Memory::WriteUnchecked_U8(newValue, curAddress_);
+			currentMIPS->InvalidateICacheRangeDeferred(curAddress_ & ~3, 4);
 			ScrollCursor(1, GotoMode::RESET);
 		}
 	}
@@ -809,7 +820,7 @@ bool ImMemView::ParseSearchString(const char* query, MemorySearchType mode) {
 			}
 		}break;
 		case BYTE_SEQ:{
-			char* s = strdup(query);
+			const char *s = query;
 			size_t len = strlen(s);
 			for (size_t index = 0; index < len; ) {
 				if (isspace(s[index])) {
@@ -829,7 +840,6 @@ bool ImMemView::ParseSearchString(const char* query, MemorySearchType mode) {
 				}
 				memSearch_.data.push_back(value);
 			}
-			free(s);
 		}
 			break;
 		default:
@@ -1214,8 +1224,10 @@ void ImMemWindow::Draw(MIPSDebugInterface *mipsDebug, ImConfig &cfg, ImControl &
 
 	StatusBar(memView_.StatusMessage());
 
+	// These are single letters, so only take them when this window has focus, or they'd be stolen from the game.
+	const bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
 	ImGui::End();
-	if (!ImGui::GetIO().WantTextInput) {
+	if (focused && !ImGui::GetIO().WantTextInput) {
 		ProcessKeyboardShortcuts();
 	}
 }

@@ -18,12 +18,21 @@
 #include "ppsspp_config.h"
 #if PPSSPP_ARCH(X86) || PPSSPP_ARCH(AMD64)
 
+#include <algorithm>
 #include <cstddef>
+#include <map>
 #include "Common/StringUtils.h"
 #include "Core/MemMap.h"
 #include "Core/MIPS/MIPSTables.h"
 #include "Core/MIPS/x86/X64IRJit.h"
 #include "Core/MIPS/x86/X64IRRegCache.h"
+
+#if PPSSPP_PLATFORM(WINDOWS) && PPSSPP_ARCH(AMD64) && !PPSSPP_PLATFORM(UWP)
+#define X64JIT_UNWIND_TABLE 1
+#include "Common/CommonWindows.h"
+#else
+#define X64JIT_UNWIND_TABLE 0
+#endif
 
 namespace MIPSComp {
 
@@ -35,32 +44,81 @@ static constexpr int MIN_BLOCK_NORMAL_LEN = 10;
 // As long as we can fit a JMP, we should be fine.
 static constexpr int MIN_BLOCK_EXIT_LEN = 5;
 
-X64JitBackend::X64JitBackend(JitOptions &jitopt, IRBlockCache &blocks)
-	: IRNativeBackend(blocks), jo(jitopt), regs_(&jo) {
-	// Automatically disable incompatible options.
-	if (((intptr_t)Memory::base & 0x00000000FFFFFFFFUL) != 0) {
-		jo.enablePointerify = false;
-	}
+X64JitBackend::X64JitBackend(JitOptions &jitopt)
+	: jo(jitopt), regs_(&jo) {
+	// Automatically disable incompatible options. Pointerify also depends on the CPU's memory base,
+	// checked in GenerateFixedCode().
 	jo.optimizeForInterpreter = false;
 
 	// Since we store the offset, this is as big as it can be.
-	AllocCodeSpace(1024 * 1024 * 16);
+	AllocCodeSpace(NATIVE_CODE_SPACE_SIZE);
 
 	regs_.Init(this);
 }
 
-X64JitBackend::~X64JitBackend() {}
+X64JitBackend::~X64JitBackend() {
+	UnregisterUnwindInfo();
+}
+
+void X64JitBackend::EmitUnwindInfo(const X64UnwindInfo &blockFrame) {
+	unwindTableData_.clear();
+#if X64JIT_UNWIND_TABLE
+	auto emit = [&](const X64UnwindInfo &info) {
+		std::vector<u8> data = info.Serialize();
+		const u8 *at = AlignCode4();
+		u8 *writable = GetWritableCodePtr();
+		ReserveCodeSpace((int)data.size());
+		memcpy(writable, data.data(), data.size());
+		return (uint32_t)GetOffset(at);
+	};
+	auto add = [&](const u8 *start, const u8 *end, uint32_t data) {
+		_assert_(start < end);
+		// The table must be sorted, without overlaps.
+		_assert_(unwindTableData_.empty() || GetOffset(start) >= unwindTableData_[unwindTableData_.size() - 2]);
+		unwindTableData_.push_back((uint32_t)GetOffset(start));
+		unwindTableData_.push_back((uint32_t)GetOffset(end));
+		unwindTableData_.push_back(data);
+	};
+
+	for (const X64UnwindInfo &info : unwind_)
+		add(info.Start(), info.End(), emit(info));
+	uint32_t blockData = emit(blockFrame.InFrame(nullptr, nullptr));
+	// The rest of the space, including the page alignment padding before the first block.
+	add(GetCodePtr(), GetBasePtr() + GetRegionSize(), blockData);
+#endif
+}
+
+void X64JitBackend::RegisterUnwindInfo() {
+	UnregisterUnwindInfo();
+#if X64JIT_UNWIND_TABLE
+	static_assert(sizeof(RUNTIME_FUNCTION) == 3 * sizeof(uint32_t), "RUNTIME_FUNCTION layout");
+	if (!unwindTableData_.empty())
+		unwindTable_ = RegisterFunctionTable(unwindTableData_.data(), (uint32_t)(unwindTableData_.size() / 3), GetBasePtr(), GetRegionSize());
+#endif
+}
+
+void X64JitBackend::UnregisterUnwindInfo() {
+#if X64JIT_UNWIND_TABLE
+	UnregisterFunctionTable(unwindTable_);
+	unwindTable_ = nullptr;
+#endif
+}
 
 static void NoBlockExits() {
 	_assert_msg_(false, "Never exited block, invalid IR?");
 }
 
-bool X64JitBackend::CompileBlock(IRBlockCache *irBlockCache, int block_num) {
+bool X64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *instructions, int count) {
 	if (GetSpaceLeft() < 0x800)
 		return false;
 
-	IRBlock *block = irBlockCache->GetBlock(block_num);
-	u32 startPC = block->GetOriginalStart();
+	// On W^X platforms (UWP), the pages we write have to be made writable first, and executable after.
+	// x86 instruction sizes vary a lot, so the range is also extended in the loop below as needed.
+	static constexpr size_t WRITE_MARGIN = 1024;
+	const size_t sizeEstimate = std::min((size_t)GetSpaceLeft(), (size_t)count * 64 + WRITE_MARGIN);
+	BeginWrite(sizeEstimate);
+	const u8 *writableEnd = GetCodePointer() + sizeEstimate;
+
 	bool wroteCheckedOffset = false;
 	if (jo.enableBlocklink && !jo.useBackJump) {
 		SetBlockCheckedOffset(block_num, (int)GetOffset(GetCodePointer()));
@@ -82,19 +140,25 @@ bool X64JitBackend::CompileBlock(IRBlockCache *irBlockCache, int block_num) {
 
 	// Don't worry, the codespace isn't large enough to overflow offsets.
 	const u8 *blockStart = GetCodePointer();
-	block->SetNativeOffset((int)GetOffset(blockStart));
+	SetBlockEntry(block_num, startPC, (int)GetOffset(blockStart));
 	compilingBlockNum_ = block_num;
 	lastConstPC_ = 0;
 
-	regs_.Start(irBlockCache, block_num);
+	regs_.Start(startPC, instructions, count);
 
-	std::vector<const u8 *> addresses;
-	addresses.reserve(block->GetNumIRInstructions());
-	const IRInst *instructions = irBlockCache->GetBlockInstructionPtr(*block);
-	for (int i = 0; i < block->GetNumIRInstructions(); ++i) {
+	std::vector<const u8 *> &addresses = irAddresses_;
+	addresses.clear();
+	addresses.reserve(count);
+	for (int i = 0; i < count; ++i) {
 		const IRInst &inst = instructions[i];
 		regs_.SetIRIndex(i);
 		addresses.push_back(GetCodePtr());
+
+		if (PlatformIsWXExclusive() && writableEnd - GetCodePointer() < (ptrdiff_t)WRITE_MARGIN) {
+			const size_t more = std::min((size_t)GetSpaceLeft(), (size_t)4096);
+			ContinueWrite(more);
+			writableEnd = GetCodePointer() + more;
+		}
 
 		CompileIRInst(inst);
 
@@ -103,6 +167,7 @@ bool X64JitBackend::CompileBlock(IRBlockCache *irBlockCache, int block_num) {
 
 		// Safety check, in case we get a bunch of really large jit ops without a lot of branching.
 		if (GetSpaceLeft() < 0x800) {
+			EndWrite();
 			compilingBlockNum_ = -1;
 			return false;
 		}
@@ -115,7 +180,7 @@ bool X64JitBackend::CompileBlock(IRBlockCache *irBlockCache, int block_num) {
 		JMP(hooks_.crashHandler, true);
 	}
 
-	int len = (int)GetOffset(GetCodePointer()) - block->GetNativeOffset();
+	int len = (int)GetOffset(GetCodePointer()) - GetBlockEntry(block_num);
 	if (len < MIN_BLOCK_NORMAL_LEN) {
 		// We need at least 10 bytes to invalidate blocks with.
 		ReserveCodeSpace(MIN_BLOCK_NORMAL_LEN - len);
@@ -140,6 +205,8 @@ bool X64JitBackend::CompileBlock(IRBlockCache *irBlockCache, int block_num) {
 		JMP(outerLoopPCInSCRATCH1_, true);
 	}
 
+	RecordIRAddresses(block_num, addresses);
+
 	if (logBlocks_ > 0) {
 		--logBlocks_;
 
@@ -148,7 +215,6 @@ bool X64JitBackend::CompileBlock(IRBlockCache *irBlockCache, int block_num) {
 			addressesLookup[addresses[i]] = i;
 
 		INFO_LOG(Log::JIT, "=============== x86 (%08x, %d bytes) ===============", startPC, len);
-		const IRInst *instructions = irBlockCache->GetBlockInstructionPtr(*block);
 		for (const u8 *p = blockStart; p < GetCodePointer(); ) {
 			auto it = addressesLookup.find(p);
 			if (it != addressesLookup.end()) {
@@ -169,13 +235,14 @@ bool X64JitBackend::CompileBlock(IRBlockCache *irBlockCache, int block_num) {
 		}
 	}
 
+	EndWrite();
 	compilingBlockNum_ = -1;
 
 	return true;
 }
 
 void X64JitBackend::WriteConstExit(uint32_t pc) {
-	int block_num = blocks_.GetBlockNumberFromStartAddress(pc);
+	int block_num = FindBlockByStart(pc);
 	const IRNativeBlock *nativeBlock = GetNativeBlock(block_num);
 
 	int exitStart = (int)GetOffset(GetCodePointer());
@@ -230,9 +297,9 @@ void X64JitBackend::CompIR_Generic(IRInst inst) {
 	SaveStaticRegisters();
 	WriteDebugProfilerStatus(IRProfilerStatus::IR_INTERPRET);
 #if PPSSPP_ARCH(AMD64)
-	ABI_CallFunctionP((const void *)&DoIRInst, (void *)value);
+	ABI_CallFunctionPP((const void *)&DoIRInst, (void *)value, mips_);
 #else
-	ABI_CallFunctionCC((const void *)&DoIRInst, (u32)(value & 0xFFFFFFFF), (u32)(value >> 32));
+	ABI_CallFunctionCCP((const void *)&DoIRInst, (u32)(value & 0xFFFFFFFF), (u32)(value >> 32), mips_);
 #endif
 	WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
 	LoadStaticRegisters();
@@ -256,7 +323,7 @@ void X64JitBackend::CompIR_Interpret(IRInst inst) {
 	if (DebugStatsEnabled()) {
 		ABI_CallFunctionP((const void *)&NotifyMIPSInterpret, (void *)MIPSGetName(op));
 	}
-	ABI_CallFunctionC((const void *)&MIPSInterpretTrampoline, inst.constant);
+	ABI_CallFunctionCP((const void *)&MIPSInterpretTrampoline, inst.constant, mips_);
 	WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
 	LoadStaticRegisters();
 }
@@ -306,7 +373,7 @@ bool X64JitBackend::DescribeCodePtr(const u8 *ptr, std::string &name) const {
 		} else if ((const Float4Constant *)ptr >= constants.vec4InitValues && (const Float4Constant *)ptr < constants.vec4InitValues + 8) {
 			name = StringFromFormat("constants.vec4InitValues[%d]", (int)((const Float4Constant *)ptr - constants.vec4InitValues));
 		} else {
-			name = "fixedCode";
+			name = DescribeFixedCode(ptr);
 		}
 	} else {
 		return IRNativeBackend::DescribeCodePtr(ptr, name);
@@ -319,13 +386,13 @@ void X64JitBackend::ClearAllBlocks() {
 	EraseAllLinks(-1);
 }
 
-void X64JitBackend::InvalidateBlock(IRBlockCache *irBlockCache, int block_num) {
-	IRBlock *block = irBlockCache->GetBlock(block_num);
-	int offset = block->GetNativeOffset();
+void X64JitBackend::InvalidateBlock(int block_num) {
+	const IRNativeBlock *nativeBlock = GetNativeBlock(block_num);
+	int offset = nativeBlock->entryOffset;
 	u8 *writable = GetWritablePtrFromCodePtr(GetBasePtr()) + offset;
 
 	// Overwrite the block with a jump to compile it again.
-	u32 pc = block->GetOriginalStart();
+	u32 pc = nativeBlock->startPC;
 	if (pc != 0) {
 		// Hopefully we always have at least 16 bytes, which should be all we need.
 		if (PlatformIsWXExclusive()) {

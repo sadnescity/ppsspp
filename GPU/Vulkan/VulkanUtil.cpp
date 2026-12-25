@@ -84,7 +84,7 @@ void InitVulkanCreateInfoFromConfig(VulkanContext::CreateInfo *info) {
 
 VkShaderModule CompileShaderModule(VulkanContext *vulkan, VkShaderStageFlagBits stage, const char *code, std::string *error) {
 	std::vector<uint32_t> spirv;
-	bool success = GLSLtoSPV(stage, code, GLSLVariant::VULKAN, spirv, error);
+	bool success = GLSLtoSPV(stage, code, GLSLVariant::VULKAN, spirv, error, &g_spirvCache);
 	if (!error->empty()) {
 		if (success) {
 			ERROR_LOG(Log::G3D, "Warnings in shader compilation!");
@@ -280,6 +280,7 @@ VkPipeline VulkanComputeShaderManager::GetPipeline(VkShaderModule cs, const char
 	pci.layout = pipelineLayout_;
 	pci.flags = 0;
 
+	std::unique_lock<std::mutex> compileLock = vulkan_->LockShaderCompile();
 	VkResult res = vkCreateComputePipelines(vulkan_->GetDevice(), pipelineCache_, 1, &pci, nullptr, &pipeline);
 	if (res != VK_SUCCESS) {
 		ERROR_LOG(Log::G3D, "Failed to create compute pipeline from shader module (%s)", tag);

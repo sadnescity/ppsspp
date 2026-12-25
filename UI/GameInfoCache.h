@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <ctime>
 #include <string>
 #include <map>
 #include <memory>
@@ -25,6 +26,7 @@
 #include <condition_variable>
 
 #include "Common/Thread/Event.h"
+#include "Common/Thread/ThreadManager.h"
 #include "Core/ELF/ParamSFO.h"
 #include "Core/Util/PSARUnpack.h"
 #include "Common/File/Path.h"
@@ -96,9 +98,10 @@ public:
 	u64 GetGameSavedataSizeInBytes() const;  // For games
 	u64 GetInstallDataSizeInBytes() const;
 
-	// For various kinds of savedata, mainly.
-	// NOTE: This one actually performs I/O directly, not cached.
+	// For various kinds of savedata, mainly. Read along with SIZE, empty before that.
 	std::string GetMTime() const;
+	// The file whose modification time GetMTime() shows.
+	Path GetMTimePath() const;
 
 	void ParseParamSFO(IdentifiedFileType type);
 	const ParamSFOData &GetParamSFO() const {
@@ -173,6 +176,7 @@ public:
 	GameRegion region = GameRegion::UNKNOWN;
 	IdentifiedFileType fileType;
 	bool hasConfig = false;
+	bool notDownloaded = false;  // An iCloud file that isn't on the device, so nothing was read from it.
 
 	// Pre read the data, create a texture the next time
 	GameInfoTex icon;
@@ -189,10 +193,18 @@ public:
 	u64 gameSizeOnDisk = 0;  // compressed size, in case of CSO
 	u64 saveDataSize = 0;
 	u64 installDataSize = 0;
+	// With SIZE.
+	bool hasMTime = false;
+	tm mtime{};
 
 	// The firmware updater bundled on the disc, if any - see GameInfoFlags::BUNDLED_UPDATE_INFO.
 	// Always left empty for anything that isn't an ISO.
 	BundledUpdateInfo bundledUpdate;
+
+	// For PSP_ISO, with PARAM_SFO: what the disc holds (PSP_UMD_TYPE_* bits), and for a disc with video,
+	// whether its game can boot.
+	u32 umdDiscType = 0;
+	bool umdHasBootableGame = false;
 
 	std::string errorString;
 
@@ -220,6 +232,8 @@ public:
 	// Cancels in-flight loads and drops everything, textures included. Main thread only.
 	void Clear();
 	void PurgeType(IdentifiedFileType fileType);
+	// Drops what's known about one file, so it's read again next time it's asked for.
+	void Forget(const Path &gamePath);
 
 	// All data in GameInfo including icon.texture may be zero the first time you call this
 	// but filled in later asynchronously in the background. So keep calling this,
@@ -227,7 +241,11 @@ public:
 	// because they're big. bgTextures and sound may be discarded over time as well.
 	// NOTE: This never returns null, so you don't need to check for that. Do check Ready() flags though.
 	// It's OK to pass in nullptr for draw if you don't need the actual texture right now.
-	std::shared_ptr<GameInfo> GetInfo(Draw::DrawContext *draw, const Path &gamePath, GameInfoFlags wantFlags, GameInfoFlags *outHasFlags = nullptr, GameInfoFlags refetchFlags = GameInfoFlags::EMPTY);
+	// priority orders the background loads: NORMAL for what's on screen, LOW for speculative work like
+	// search. HIGH is for a one-off request you're about to block on: it doesn't wait behind a
+	// lower-priority load that's already queued for the same data, it queues its own - so don't use it
+	// every frame.
+	std::shared_ptr<GameInfo> GetInfo(Draw::DrawContext *draw, const Path &gamePath, GameInfoFlags wantFlags, GameInfoFlags *outHasFlags = nullptr, GameInfoFlags refetchFlags = GameInfoFlags::EMPTY, TaskPriority priority = TaskPriority::NORMAL);
 	void FlushBGs();  // Gets rid of all BG textures. Also gets rid of bg sounds.
 
 	void CancelAll();
@@ -243,3 +261,7 @@ private:
 
 // This one can be global, no good reason not to.
 extern GameInfoCache *g_gameInfoCache;
+
+// Whether a folder in PSP/SAVEDATA holds data a game installed (or downloaded) there, rather than a save.
+// Games write those files with sceIo rather than the savedata utility, so PARAM.SFO's file list leaves them out.
+bool IsInstalledGameData(const Path &saveDir);
